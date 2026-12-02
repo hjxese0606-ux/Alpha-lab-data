@@ -1,0 +1,1540 @@
+% !TEX program = xelatex
+% CRSP 美股日频数据手册
+% 编译：Overleaf 中将 Compiler 设为 XeLaTeX。
+% 附录的完整代码通过 \lstinputlisting 读入：请把 DataExtraction.py、MergeDaily.py、02_build_link.py、03_clean_compustat.py 与本文件一起上传到 Overleaf 项目根目录。
+% 未上传时附录会显示提示文字，不影响其余部分编译。
+
+\documentclass[11pt,a4paper,fontset=fandol]{ctexart}
+
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,longtable,tabularx,multirow,array}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{xurl}
+\makeatletter\g@addto@macro\UrlBreaks{\do\_}\makeatother
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!60!black]{hyperref}
+
+\setlist{itemsep=2pt,topsep=4pt}
+\captionsetup{font=small,labelfont=bf}
+\renewcommand{\arraystretch}{1.15}
+\setlength{\emergencystretch}{3em} % 段落中有不能断开的长变量名时，允许适当拉宽字距，避免超出页边距
+
+% 变量名：等宽字体，自动处理下划线；允许在 _ . / 后换行，避免长变量名超出页边距
+\DeclareUrlCommand\var{\urlstyle{tt}}
+
+\definecolor{codebg}{RGB}{247,247,247}
+\definecolor{codecomment}{RGB}{0,128,0}
+\definecolor{codekw}{RGB}{0,0,160}
+\definecolor{codestr}{RGB}{163,21,21}
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  backgroundcolor=\color{codebg},
+  keywordstyle=\color{codekw}\bfseries,
+  commentstyle=\color{codecomment},
+  stringstyle=\color{codestr},
+  frame=single, rulecolor=\color{black!20},
+  breaklines=true, breakatwhitespace=false,
+  columns=fullflexible, keepspaces=true,
+  showstringspaces=false,
+  numbers=left, numberstyle=\tiny\color{black!50}, numbersep=6pt,
+  xleftmargin=1.6em, framexleftmargin=1.4em,
+  tabsize=4,
+}
+\lstdefinestyle{py}{language=Python}
+\lstdefinestyle{sql}{language=SQL,morekeywords={COPY,STDOUT,DISTINCT,ON,WINDOW,OVER,PARTITION,FORMAT,HEADER,lag,row_number}}
+
+\title{\textbf{美股数据手册：CRSP 日频行情与 Compustat 财报}\\[4pt]\large 数据来源、清洗流程、变量字典与特征构建指南（1958--2025）}
+\author{AlphaLAB}
+\date{2026 年 11 月}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+本手册说明 \var{crsp_clean_daily.parquet} 的构建过程和使用方法。数据取自 WRDS 上的 CRSP 美股数据库（CIZ / v2 格式），
+覆盖 1958-01-02 至 2025-12-31 的 17{,}115 个交易日、26{,}499 只美国普通股，共 73{,}848{,}765 行，
+每行是一只股票一个交易日。清洗以 Gu, Kelly \& Xiu (2020) 为主要参照，股票池采用 Fama \& French (1993) 的普通股口径，
+退市收益按 Shumway (1997) 调整，CIZ 下的具体实现参照 Jensen, Kelly \& Pedersen (2023) 的开源代码。
+第一部分说明数据来源、清洗目标和每个处理步骤及其代码；第二部分是变量字典，给出各变量的含义、单位、取值范围和计算公式，并总结回测时的注意事项。
+第三部分说明 Compustat 季度和年度财报、自建的 Compustat--CRSP 链接表，以及如何用它们构建无前视偏差的公司特征（账面市值比、盈利能力、应计等）。
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%======================================================================
+\part{数据来源与清洗流程}
+%======================================================================
+
+\section{数据来源}
+
+\subsection{CRSP 与 CIZ 格式}
+
+CRSP（Center for Research in Security Prices）是美股实证研究最常用的价格与收益数据库，通过 WRDS（Wharton Research Data Services）
+的 PostgreSQL 服务器访问。2022 年起 CRSP 推出新的数据格式 Flat File Format 2.0（CIZ），WRDS 上的表名加后缀 \var{_v2}。
+旧格式（SIZ，即 \var{crsp.dsf}、\var{crsp.msenames}、\var{crsp.msedelist} 等）只更新到 2024 年 12 月；查询旧表不会报错，
+但数据会停在 2024-12。为覆盖 2025 年及以后的数据，本数据全部使用 CIZ 表。
+
+CIZ 与旧格式的主要区别有三点，后文的处理都与此有关：
+\begin{enumerate}
+  \item 变量改名，并按频率加前缀，例如旧版 \var{prc}、\var{ret} 在日频表中为 \var{dlyprc}、\var{dlyret}。
+  \item 股票属性不再用数字代码 \var{shrcd}、\var{exchcd}，而是拆成多个字母代码字段（\var{sharetype}、\var{primaryexch} 等），见第 \ref{sec:universe} 节。
+  \item 价格不再用负号表示买卖报价均值（旧版 \var{prc}$<0$），改由 \var{dlyprcflg} 标明价格类型。
+\end{enumerate}
+
+\subsection{使用的数据表}
+
+\begin{table}[htbp]
+\centering
+\caption{使用的 WRDS 数据表}
+\label{tab:tables}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{4.5cm} X >{\raggedright\arraybackslash}p{2.9cm}}
+\toprule
+表 & 内容 & 每行代表 \\
+\midrule
+\var{crsp.dsf_v2} & 日频行情：价格、开高低收、收益、成交量、流通股数、价格类型、复权因子、退市标记 & 一只股票一个交易日 \\
+\var{crsp.stksecurityinfohist} & 证券属性的历史记录：ticker、主交易所、股票类型、发行人类型、交易状态等 & 一段属性不变的时间区间 \\
+\var{crsp.stkdelists} & 退市事件：退市日期、退市收益、退市原因与方式 & 一次退市 \\
+\var{ff.factors_daily} & Fama-French 日频因子：\var{mktrf}、\var{smb}、\var{hml}、\var{umd} 和无风险利率 \var{rf} & 一个交易日 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{初始数据的格式}
+
+\begin{itemize}
+  \item \textbf{\var{dsf_v2}} 是长表，主键为 (\var{permno}, \var{dlycaldt})。它包含所有在 CRSP 覆盖范围内的证券（含 ADR、ETF、REIT、
+        基金等），也包含不在主板交易的日子，因此需要与属性表关联后筛选。价格、成交量、股本均未复权；\var{dlyret} 已处理分红再投资和拆股。
+  \item \textbf{\var{stksecurityinfohist}} 是区间表：每行给出一个 \var{permno} 在 [\var{secinfostartdt}, \var{secinfoenddt}] 内的属性。
+        股票转板、更名、类型变化时会产生新的一行。同一天可能有多条记录重叠。
+  \item \textbf{\var{stkdelists}} 每次退市一行，给出退市日 \var{delistingdt}、退市收益 \var{delret}（可能缺失），
+        以及四个描述退市性质的代码：\var{delactiontype}（方式）、\var{delreasontype}（原因）、\var{delstatustype}（状态）、\var{delpaymenttype}（支付形式）。
+  \item \textbf{\var{factors_daily}} 每个交易日一行，因子以小数表示（不是 Ken French 网站 CSV 中的百分数）。脚本会检查单位，如为百分数则自动除以 100。
+\end{itemize}
+
+\subsection{样本区间}
+
+下载区间为 1957-12-01 至 2025-12-31。多下载的 1957 年 12 月只用于计算 1958 年第一个交易日的滞后市值，不出现在输出中。
+CRSP 日频数据从 1926 年开始，但 1962 年 7 月以前只有 NYSE；AMEX 于 1962 年 7 月、NASDAQ 于 1972 年 12 月才进入 CRSP，因此股票数在这两个时点跳升（见表 \ref{tab:yearly}）。
+截止日期由脚本运行时查询 WRDS 最新数据日期自动确定；本版本运行时（2026-11-26）CRSP 的最新数据为 2025-12-31。
+
+%----------------------------------------------------------------------
+\section{清洗目标}
+\label{sec:goal}
+
+\subsection{目标}
+
+清洗的目标是得到一张可以直接用于日频横截面回测的面板，满足：
+\begin{enumerate}
+  \item \textbf{股票池标准、可比}：美国普通股，在 NYSE / AMEX / NASDAQ 主板正常交易，与学术文献和 Fama-French 因子的口径一致。
+  \item \textbf{没有幸存者偏差}：保留所有退市股票退市前的数据，并把退市收益计入最后一个交易日的收益。
+  \item \textbf{没有前视偏差}：用于加权的市值是上一交易日的值，只在上一条记录确实是上一交易日时才给出。
+  \item \textbf{单位与缺失值清楚}：价格为 0 或负数视为缺失，不产生 0 市值；所有派生变量的公式明确。
+  \item \textbf{附带外生基准}：无风险利率和 Fama-French 因子，用于计算超额收益和绩效归因。
+\end{enumerate}
+
+\subsection{参考文献与对应的处理}
+
+\begin{table}[htbp]
+\centering
+\caption{各处理步骤的文献依据}
+\label{tab:refs}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{3.3cm} >{\raggedright\arraybackslash}p{4.6cm} X}
+\toprule
+处理 & 依据 & 说明 \\
+\midrule
+股票池：普通股、三大交易所 & Fama \& French (1993) & 旧版 \var{shrcd} $\in\{10,11\}$、\var{exchcd} $\in\{1,2,3\}$；CIZ 等价条件取自 Tidy Finance（Scheuch, Voigt \& Weiss 2023） \\
+退市收益、缺失时补 $-30\%$ & Shumway (1997) & 业绩原因退市（旧版 \var{dlstcd} = 500 或 520--584）且退市收益缺失时补 $-30\%$ \\
+CIZ 下的退市处理与代码映射 & Jensen, Kelly \& Pedersen (2023) 的开源代码 \var{bkelly-lab/jkp-data} & 日频退市行的处理、业绩原因退市在 CIZ 中的等价条件 \\
+NASDAQ 成交量调整 & Gao \& Ritter (2010) & 2004 年前 NASDAQ 成交量存在交易商间重复计数 \\
+滞后市值 \var{mvel1}、超额收益 & Gu, Kelly \& Xiu (2020)；Green, Hand \& Zhang (2017) & 变量命名沿用 GKX；GKX 用国库券利率作为无风险利率 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{与 Gu, Kelly \& Xiu (2020) 的差异}
+
+GKX 是月频研究，股票池也更宽（原文脚注 28：保留股价低于 5 美元的股票、\var{shrcd} 不是 10/11 的证券和金融公司）。
+本数据面向日频回测，在以下几处与 GKX 不同：
+
+\begin{table}[htbp]
+\centering
+\caption{本数据与 GKX (2020) 的差异}
+\label{tab:gkx}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{2.3cm} >{\raggedright\arraybackslash}p{4.4cm} >{\raggedright\arraybackslash}p{4.4cm} X}
+\toprule
+项目 & GKX (2020) & 本数据 & 理由 \\
+\midrule
+频率 & 月度 & 日度 & 日频策略回测 \\
+样本区间 & 1957-03 至 2016-12 & 1958-01 至 2025-12 & 研究需要 \\
+股票池 & NYSE/AMEX/NASDAQ 上市的全部证券 & 其中的美国普通股 & 与 FF 因子口径一致，便于用 FF 因子作基准；需要更宽口径时可修改 SQL \\
+低价股、金融股 & 保留 & 保留 & 相同；回测时可自行过滤（见第 \ref{sec:backtest} 节） \\
+\var{mvel1} & 上月末市值的对数 & 上一交易日市值（百万美元，未取对数） & 本数据中主要用作加权权重；需要特征时取 $\log$ 即可 \\
+无风险利率 & 国库券利率 & FF 因子文件中的 1 个月国库券利率（日化） & 同一来源 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+%----------------------------------------------------------------------
+\section{实现流程}
+
+\subsection{总体流程}
+
+全部处理由两个脚本完成：
+\begin{enumerate}
+  \item \var{DataExtraction.py}：连接 WRDS，下载四张表，在本地清洗，按年输出到 \var{crsp_clean_daily/}，同时输出 \var{ff_factors_daily.parquet}。
+  \item \var{MergeDaily.py}：把逐年文件合并成单个文件 \var{crsp_clean_daily.parquet}。
+\end{enumerate}
+
+\var{DataExtraction.py} 分五步运行：
+\begin{enumerate}[label=\textbf{[\arabic*/5]}]
+  \item 连接 WRDS（经本机代理转发，见第 \ref{sec:download} 节）。
+  \item 预检所有用到的表和字段是否存在，并查询 WRDS 最新数据日期。
+  \item 下载辅助表：退市事件、FF 日频因子、复权因子变化点。
+  \item 按月下载日频行情，服务器端完成股票池筛选，每月存为 \var{crsp_daily_raw/YYYY-MM.parquet}（支持断点续传）。
+  \item 本地逐年清洗：删除退市行、处理价格、计算市值与换手率、滞后市值、退市收益、复权价格、超额收益，然后输出。
+\end{enumerate}
+
+\subsection{股票池筛选}
+\label{sec:universe}
+
+在服务器端把 \var{dsf_v2} 与 \var{stksecurityinfohist} 按 \var{permno} 和日期区间关联，只保留当天属性满足以下全部条件的行：
+
+\begin{table}[htbp]
+\centering
+\caption{股票池条件（CIZ 字段）及其旧版等价条件}
+\label{tab:universe}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{5.6cm} X}
+\toprule
+CIZ 条件 & 含义 / 旧版等价 \\
+\midrule
+\var{sharetype = 'NS'}，\var{securitytype = 'EQTY'}，\var{securitysubtype = 'COM'} & 普通股，无特殊股份类型；对应 \var{shrcd} 的第一位为 1 \\
+\var{issuertype IN ('ACOR','CORP')} & 发行人为公司（排除基金、信托等） \\
+\var{usincflg = 'Y'} & 在美国注册；排除外国公司（旧版 \var{shrcd} = 12） \\
+\var{primaryexch IN ('N','A','Q')} & 主交易所为 NYSE / AMEX / NASDAQ；对应 \var{exchcd} $\in\{1,2,3\}$ \\
+\var{conditionaltype = 'RW'} & 正常交易（regular way），排除 when-issued 交易（旧版 \var{exchcd} 31--33） \\
+\var{tradingstatusflg = 'A'} & 交易状态为活跃，排除停牌、暂停交易等 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+同一天如果有多条属性记录满足条件，取 \var{secinfostartdt} 最晚的一条（PostgreSQL 的 \var{DISTINCT ON}），保证 (\var{permno}, \var{date}) 唯一。
+查询以 \var{COPY ... TO STDOUT} 的 CSV 流传输，比逐行返回更省流量：
+
+\begin{lstlisting}[style=sql]
+COPY (
+    SELECT DISTINCT ON (dsf.permno, dsf.dlycaldt)
+           dsf.permno::int  AS permno,   dsf.dlycaldt AS date,
+           ssih.ticker,     ssih.primaryexch,
+           dsf.dlyprcflg    AS prcflg,   dsf.dlyprc   AS prc,
+           dsf.dlyopen AS open, dsf.dlyhigh AS high, dsf.dlylow AS low, dsf.dlyclose AS close,
+           dsf.dlyret       AS ret,      dsf.dlyvol   AS vol,
+           dsf.shrout,      dsf.dlydelflg AS delflg
+    FROM crsp.dsf_v2 AS dsf
+    JOIN crsp.stksecurityinfohist AS ssih
+      ON  ssih.permno = dsf.permno
+      AND dsf.dlycaldt BETWEEN ssih.secinfostartdt AND ssih.secinfoenddt
+    WHERE dsf.dlycaldt BETWEEN %(start)s AND %(end)s
+      AND ssih.sharetype = 'NS'   AND ssih.securitytype = 'EQTY'
+      AND ssih.securitysubtype = 'COM' AND ssih.usincflg = 'Y'
+      AND ssih.issuertype IN ('ACOR', 'CORP')
+      AND ssih.primaryexch IN ('N', 'A', 'Q')
+      AND ssih.conditionaltype = 'RW' AND ssih.tradingstatusflg = 'A'
+    ORDER BY dsf.permno, dsf.dlycaldt, ssih.secinfostartdt DESC
+) TO STDOUT WITH (FORMAT csv, HEADER true)
+\end{lstlisting}
+
+\subsection{价格、市值与换手率}
+
+\paragraph{价格。} 所有价格（\var{prc}、\var{open}、\var{high}、\var{low}、\var{close}）$\le 0$ 时设为缺失。这样市值不会出现 0，
+避免对数市值为 $-\infty$、市值加权权重为 0 等问题。
+另有少数原始记录 \var{high} $<$ \var{low}（1958--1991 年共 134 行，疑为 CRSP 原始数据把两者录反），无法判断哪个正确，清洗时把这两列都置为缺失；\var{prc} 不受影响。
+
+\paragraph{市值。} $\text{mktcap}_{i,t} = \text{prc}_{i,t}\times\text{shrout}_{i,t}$，单位千美元（\var{shrout} 单位千股）。
+
+\paragraph{换手率与 NASDAQ 调整。} 2004 年前 NASDAQ 的成交量包含交易商之间的交易，存在重复计数。按 Gao \& Ritter (2010)，
+计算换手率前对 NASDAQ 股票的成交量除以调整系数 $\kappa_t$：
+\begin{equation}
+\label{eq:turnover}
+\text{turnover}_{i,t}=\frac{\text{vol}_{i,t}/\kappa_{i,t}}{\text{shrout}_{i,t}\times 1000},\qquad
+\kappa_{i,t}=\begin{cases}
+2.0 & \text{NASDAQ},\ t< \text{2001-02-01}\\
+1.8 & \text{NASDAQ},\ \text{2001-02-01}\le t\le \text{2001-12-31}\\
+1.6 & \text{NASDAQ},\ \text{2002-01-01}\le t\le \text{2003-12-31}\\
+1.0 & \text{其他}
+\end{cases}
+\end{equation}
+\var{vol} 列保留 CRSP 原值，调整只体现在 \var{turnover} 中。
+
+\begin{lstlisting}[style=py]
+for c in ["prc", "open", "high", "low", "close"]:
+    df[c] = df[c].where(df[c] > 0)
+df["mktcap"] = df["prc"] * df["shrout"]
+nasdaq_div = np.select(
+    [df["date"] < "2001-02-01", df["date"] <= "2001-12-31", df["date"] <= "2003-12-31"],
+    [2.0, 1.8, 1.6],
+    default=1.0,
+)
+vol_div = np.where(df["primaryexch"].eq("Q").to_numpy(dtype=bool, na_value=False), nasdaq_div, 1.0)
+df["turnover"] = df["vol"] / vol_div / (df["shrout"].where(df["shrout"] > 0) * 1000)
+\end{lstlisting}
+
+\subsection{滞后市值 \texorpdfstring{\texttt{mvel1}}{mvel1}}
+
+记 $\tau(t)$ 为全市场交易日历中 $t$ 的上一个交易日（交易日历取样本中出现过的所有日期）。对股票 $i$ 在 $t$ 日的记录，
+设其上一条记录的日期为 $s$：
+\begin{equation}
+\text{mvel1}_{i,t}=\begin{cases}
+\text{mktcap}_{i,s}/1000 & s=\tau(t)\\
+\text{缺失} & \text{否则}
+\end{cases}
+\qquad(\text{百万美元})
+\end{equation}
+即只有上一条记录恰好是上一交易日时才取值。若股票停牌或暂时离开股票池后又回来，回来当天的 \var{mvel1} 为缺失，
+而不是取很多天以前的市值。滞后在股票池筛选之后计算，所以 \var{mvel1} 只来自股票池内的记录。
+
+\begin{lstlisting}[style=py]
+df = df.sort_values(["permno", "date"], ignore_index=True)
+days = np.sort(df["date"].unique())
+prev_trading_day = pd.Series(days[:-1], index=days[1:])
+g = df.groupby("permno")
+is_prev_day = g["date"].shift(1) == df["date"].map(prev_trading_day)
+df["mvel1"] = g["mktcap"].shift(1).where(is_prev_day) / 1000.0
+\end{lstlisting}
+
+逐年处理时会把上一年 12 月的数据一起读入，以便计算每年第一个交易日的 \var{mvel1}，之后再删去。
+
+\subsection{退市收益}
+\label{sec:delist}
+
+\paragraph{问题。} 股票退市后，投资者通常只能以低于最后收盘价的价格卖出，或得到清算、并购的支付。只用退市前的日收益会高估退市股票的收益
+（幸存者偏差）。Shumway (1997) 发现这一偏差主要来自业绩原因退市，而这类退市的收益在 CRSP 中常常缺失。
+
+\paragraph{CIZ 日频数据的特点。} 在 CIZ 日频表中，退市收益不在最后一个交易日的 \var{dlyret} 里，而是记在退市后单独的一行
+（\var{dlydelflg = 'Y'}，日期为退市后的下一交易日）。这一行通常已不在主板交易，大多会被股票池条件过滤掉；
+直接使用会导致退市收益或者丢失，或者与 \var{stkdelists} 重复计算。
+
+\paragraph{处理步骤}（参照 JKP 代码）：
+\begin{enumerate}
+  \item 删除 \var{dlydelflg = 'Y'} 的行。
+  \item 把 \var{stkdelists} 中每个退市事件匹配到该股票\textbf{在退市日当天或之前、股票池内的最后一个交易日}（\var{merge_asof}，向后查找）。
+        两者相隔超过 365 个自然日视为匹配失败。窗口放宽到一年，是为了覆盖破产重整、监管调查等先长期停牌、之后才正式退市的股票（早期版本用 31 天，会漏掉这类事件）。
+        本次运行中，样本内 22{,}770 个退市事件有 22{,}685 个匹配成功，其中 22{,}676 个恰好匹配到退市日当天；最后交易日与退市日相隔 32--180 天的 4 个、181--365 天的 1 个。
+  \item 若 \var{delret} 缺失且属于业绩原因退市，补 $\text{delret}=-0.30$（Shumway 1997）。本次共补 2{,}435 个，另有 20{,}085 个使用 CRSP 实际的退市收益。
+  \item 合成总收益：
+  \begin{equation}
+  \text{tot\_ret}_{i,t}=\begin{cases}
+  (1+\text{ret}_{i,t})(1+\text{delret}_{i,t})-1 & \text{delret 非缺失（ret 缺失时按 0 计）}\\
+  \text{ret}_{i,t} & \text{其他}
+  \end{cases}
+  \end{equation}
+\end{enumerate}
+这相当于假设投资者在最后一个交易日收盘时就得到了退市收益。
+
+\paragraph{业绩原因退市的 CIZ 等价条件。} 旧版用 \var{dlstcd} = 500 或 520--584 识别业绩原因退市。CIZ 中改用四个代码字段，
+等价条件取自 JKP 代码：\var{delactiontype = 'GDR'}、\var{delpaymenttype = 'PRCF'}、\var{delstatustype = 'VCL'}，
+且 \var{delreasontype} 属于表 \ref{tab:badreason} 中的取值。
+
+\begin{table}[htbp]
+\centering
+\caption{视为业绩原因退市的 \texttt{delreasontype} 取值}
+\label{tab:badreason}
+\small
+\begin{tabular}{llll}
+\toprule
+代码 & 含义 & 代码 & 含义 \\
+\midrule
+UNAV & 原因不明（旧版 500） & BKPY & 破产 \\
+MVOT & 转至场外交易 OTC & OFFRE & 发行撤销 \\
+MTMK & 做市商不足 & DELQ & 未按时提交报告或缴费 \\
+SHLD & 股东人数不足 & FARG & 未能注册 \\
+LP & 股价过低 & EQRQ & 不满足权益要求 \\
+INSC & 资本不足 & DEEX & 豁免申请被拒 \\
+INSF & 流通股不足 & FING & 不满足财务标准 \\
+CORQ & 公司申请 & DERE & 注销登记 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Shumway \& Warther (1999) 建议 NASDAQ 股票用 $-55\%$；本数据统一使用 $-30\%$。需要修改时，在代码中按 \var{primaryexch} 分别赋值即可。
+
+\begin{lstlisting}[style=py]
+events = pd.merge_asof(
+    df_delist[df_delist["permno"].isin(keys["permno"])].sort_values("delistingdt"),
+    keys.rename(columns={"date": "match_date"}).sort_values("match_date"),
+    left_on="delistingdt", right_on="match_date", by="permno",
+    direction="backward", tolerance=pd.Timedelta(days=DELIST_MATCH_DAYS),
+)
+events["bad_delist"] = (
+    events["delactiontype"].eq("GDR") & events["delpaymenttype"].eq("PRCF")
+    & events["delstatustype"].eq("VCL") & events["delreasontype"].isin(BAD_DELIST_REASONS)
+)
+# 逐年清洗时:
+df = df.merge(events, on=["permno", "date"], how="left")
+impute = df["delret"].isna() & df["bad_delist"].eq(True)
+df.loc[impute, "delret"] = -0.30
+has_delret = df["delret"].notna()
+df["tot_ret"] = np.where(has_delret, (1 + df["ret"].fillna(0)) * (1 + df["delret"]) - 1, df["ret"])
+\end{lstlisting}
+
+\subsection{复权因子与复权价格}
+\label{sec:cumfac}
+
+\var{dsf_v2} 中的累计复权因子 \var{dlycumfacpr}（价格）和 \var{dlycumfacshr}（股数）只在拆股、送股等事件时变化。
+为了不重新下载全部行情，脚本只下载因子的变化点（每只股票每年第一个交易日，以及因子与前一交易日不同的日子，共 248{,}001 条），
+在本地用 \var{merge_asof} 向前填充到每个交易日。复权价格为
+\begin{equation}
+\text{adjP}_{i,t}=\frac{P_{i,t}}{\text{cfacpr}_{i,t}},\qquad P\in\{\text{prc},\text{open},\text{high},\text{low},\text{close}\}.
+\end{equation}
+
+\begin{lstlisting}[style=sql]
+SELECT permno::int AS permno, dlycaldt AS date,
+       dlycumfacpr::float8 AS cfacpr, dlycumfacshr::float8 AS cfacshr
+FROM (
+    SELECT permno, dlycaldt, dlycumfacpr, dlycumfacshr,
+           lag(dlycumfacpr)  OVER w AS prev_pr,
+           lag(dlycumfacshr) OVER w AS prev_shr,
+           row_number()      OVER w AS rn
+    FROM crsp.dsf_v2
+    WHERE dlycaldt BETWEEN %(start)s AND %(end)s
+    WINDOW w AS (PARTITION BY permno ORDER BY dlycaldt)
+) AS t
+WHERE rn = 1 OR dlycumfacpr IS DISTINCT FROM prev_pr OR dlycumfacshr IS DISTINCT FROM prev_shr
+\end{lstlisting}
+
+\paragraph{复权方式：只含拆股的前复权。} CIZ 的累计因子以该股票\textbf{最后一个交易日}为基准（因子 $=1$），向历史回溯：
+最新价格保持真实值，历史价格按之后发生的拆股、送股比例缩放，因此 \var{adj*} 是\textbf{前复权}价格。它与国内行情软件常见的前复权有两点不同：
+\begin{enumerate}
+  \item \textbf{基准日因股票而异。} 仍在交易的股票，基准日为数据截止日；已退市的股票，基准日为它自己的最后交易日。
+        CRSP 每次更新数据后，仍在交易的股票基准日后移，历史因子可能整体变化，因此不同时间下载的复权价格不能混用。
+  \item \textbf{只调整拆股和送股，不调整现金分红。} CRSP 的价格因子在普通现金分红时为 0，分红不进入复权价。
+        因此除息日复权价会下跳，复权价的涨跌幅与 \var{ret} 不同。例如 ESBK 在 2008-06-11 复权价变化 $+4.5\%$，而 \var{ret} 为 $+5.9\%$，差额就是当天的分配。
+\end{enumerate}
+收益 \var{ret}、\var{tot_ret} 不受上述两点影响，正确用法见第 \ref{sec:adjuse} 节。
+
+\subsection{无风险利率与超额收益}
+
+\var{rf} 取自 \var{ff.factors_daily}，是 1 个月国库券利率换算的日利率（按交易日复利后等于月利率）。超额收益
+\begin{equation}
+\text{exret}_{i,t}=\text{tot\_ret}_{i,t}-\text{rf}_t .
+\end{equation}
+FF 因子在 WRDS 上的更新通常晚于 CRSP，最新几天的 \var{rf} 和 \var{exret} 可能缺失；本版本没有缺失。
+
+\subsection{最后的删除}
+\label{sec:finaldrop}
+
+只删除 \var{tot_ret} 缺失的行（366{,}296 行，CRSP 当天没有收益，主要是股票首次出现在 CRSP 的第一天；1962 年 AMEX、1972 年 NASDAQ 整体进入 CRSP 时集中出现）；\var{mvel1} 缺失的行\textbf{保留}（25{,}273 行），由回测代码在计算市值加权权重时自行过滤。
+
+\paragraph{为什么不删除 \texorpdfstring{\texttt{mvel1}}{mvel1} 缺失的行。} 早期版本同时删除了 \var{mvel1} 缺失的行，
+核实后发现这会误删一部分有收益的观测（抽查 2008、2020 两年）：
+\begin{itemize}
+  \item 主要来源是\textbf{前一天价格缺失}（前一天没有市值，于是当天 \var{mvel1} 为空）：2008 年 139 行，2020 年 13 行。
+        这些行的收益波动明显偏大（2020 年被删行的平均 $|\text{ret}|$ 为 16.5\%，全样本为 3.3\%），删除会带来轻微的系统性偏差。
+  \item 其次是每只股票首次进入股票池的第一天（2008 年 4 行，2020 年 9 行），以及离开股票池很久后回来的第一天（2008 年 1 行）。
+        短期停牌在数据中并不造成缺口，因此“复牌首日被删”的情况极少。
+  \item 全样本有 6 个退市事件因此被删，退市收益随之丢失（9{,}176 个退市收益只剩 9{,}170 个），属于幸存者偏差。修改后 9{,}176 个全部保留。
+\end{itemize}
+如果策略在前一天已持有某只股票，它当天的收益必须计入，不论 \var{mvel1} 是否存在。因此底层数据保留这些行，
+只在“建仓、确定权重”时要求 \var{mvel1} 非缺失（见第 \ref{sec:backtest} 节）。\var{mvel1} 的定义保持严格（只取上一交易日的市值），不回看更早的市值。
+
+\subsection{下载、连接与断点续传}
+\label{sec:download}
+
+\begin{itemize}
+  \item \textbf{代理转发。} 从国内直连 WRDS 服务器实测约 20 KB/s，经境外代理约 600--800 KB/s。PostgreSQL 连接不会走系统代理，
+        因此脚本在本机开一个端口，通过 HTTP 代理（\var{PROXY = "127.0.0.1:7897"}，HTTP CONNECT 方法）把数据库连接转发到
+        \var{wrds-pgdata.wharton.upenn.edu:9737}。不用代理时设 \var{PROXY = None}。
+  \item \textbf{账号。} 从环境变量 \var{WRDS_USER}、\var{WRDS_PASSWORD} 读取，未设置密码时运行中提示输入。开启 Duo 的账号每建立一条新连接需要在手机上批准一次；
+        脚本全程复用一条连接。
+  \item \textbf{可靠性。} 连接超时 90 秒；开启 TCP 保活；网络错误时自动重连，每步最多 3 次。
+  \item \textbf{断点续传。} 行情按月下载，每月先写临时文件再改名为 \var{crsp_daily_raw/YYYY-MM.parquet}。中断后重新运行，已下载的月份自动跳过。
+        清洗每次都从原始文件重新做。
+  \item \textbf{进度。} 进度条显示已完成月数、预计剩余时间、当月已下载 MB、实时网速和首字节等待时间。
+\end{itemize}
+
+\subsection{数据质量检验}
+
+\paragraph{与 Fama-French 市场收益对比。} 用 \var{mvel1} 对 \var{tot_ret} 做市值加权，得到每日市场收益，与 \var{ff.factors_daily} 中的
+$\text{mkt}=\text{mktrf}+\text{rf}$ 比较（抽查四年）：
+
+\begin{table}[htbp]
+\centering
+\caption{市值加权收益与 FF 市场收益的对比}
+\label{tab:vwcheck}
+\begin{tabular}{lcccc}
+\toprule
+年份 & 交易日数 & 相关系数 & 平均差（bp） & $|$差$|$ 的 99\% 分位（bp） \\
+\midrule
+1965 & 252 & 0.99991 & $-0.02$ & 1.05 \\
+1987 & 253 & 1.00000 & $0.00$ & 1.13 \\
+2008 & 253 & 1.00000 & $-0.12$ & 1.68 \\
+2024 & 252 & 0.99997 & $0.03$ & 2.31 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+两者几乎一致，说明股票池、收益和权重的口径与 FF 因子一致。交易日历也与 FF 因子文件完全一致（1958--2025 年均为 17{,}115 天）。
+
+\paragraph{其他检验。} (\var{permno}, \var{date}) 无重复；\var{high} $<$ \var{low} 的行为 0（源数据有 134 行，已在清洗时置为缺失）；有成交日（\var{prcflg = 'TR'}）的 \var{close} 与 \var{prc} 完全一致；
+复权因子和 \var{rf} 无缺失；合并后行数与逐年文件之和一致。
+
+%======================================================================
+\part{数据结构与变量字典}
+%======================================================================
+
+\section{文件与结构}
+
+\begin{table}[htbp]
+\centering
+\caption{输出文件}
+\label{tab:files}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{5.9cm} X}
+\toprule
+文件 & 内容 \\
+\midrule
+\var{crsp_clean_daily.parquet} & 主表，单个文件，3.26 GB，73{,}848{,}765 行 $\times$ 32 列 \\
+\var{crsp_clean_daily/YYYY.parquet} & 同一数据按年拆分，每年一个文件，便于只读部分年份 \\
+\var{ff_factors_daily.parquet} & FF 日频因子，1958-01-02 至 2025-12-31，17{,}115 行 \\
+\var{crsp_daily_raw/YYYY-MM.parquet} & 下载的原始数据（筛选后、清洗前），用于断点续传和重新清洗 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+主表为\textbf{长表}，每行是一只股票一个交易日，主键 (\var{permno}, \var{date}) 唯一，文件内按年份、再按 (\var{permno}, \var{date}) 排序。
+全部读入约需 10--12 GB 内存，建议只读需要的列：
+
+\begin{lstlisting}[style=py]
+import pandas as pd
+df = pd.read_parquet("crsp_clean_daily.parquet",
+                     columns=["permno", "date", "tot_ret", "exret", "mvel1"])
+# 转成"日期 x 股票"的宽表
+ret_wide = df.pivot(index="date", columns="permno", values="exret")
+\end{lstlisting}
+
+\subsection{样本概况}
+
+\begin{itemize}
+  \item 交易日：17{,}115 天（1958-01-02 至 2025-12-31）。
+  \item 股票：26{,}499 个 \var{permno}；每日截面股票数最少 1{,}033、中位数 4{,}538、最多 7{,}465。
+  \item 交易所分布（行数）：NASDAQ 55.5\%，NYSE 31.8\%，AMEX 12.7\%。
+  \item 价格类型：有成交（TR）59{,}837{,}428 行，无成交、用买卖报价均值（BA）14{,}011{,}337 行（19.0\%）。BA 主要来自早期 NASDAQ：1970 年代 NASDAQ 股票 100\% 为 BA，1980 年代 66\%，1990 年代 19\%，2010 年以后约 2\%——当时 CRSP 对 NASDAQ 只记录报价、不记录成交价。
+因此 1980 年代以前的 NASDAQ 股票 \var{open}、\var{high}、\var{low}、\var{close} 基本缺失，依赖这些字段的特征（如日内振幅）只能从 NASDAQ 有成交价之后计算。
+\end{itemize}
+
+\begin{longtable}{crrrr}
+\caption{逐年样本规模}\label{tab:yearly}\\
+\toprule
+年份 & 行数 & 股票数 & 交易日 & 有退市收益的行 \\
+\midrule
+\endfirsthead
+\toprule
+年份 & 行数 & 股票数 & 交易日 & 有退市收益的行 \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+1958 & 262{,}681 & 1{,}064 & 252 & 21 \\
+1959 & 264{,}723 & 1{,}077 & 253 & 17 \\
+1960 & 271{,}118 & 1{,}113 & 252 & 24 \\
+1961 & 274{,}336 & 1{,}139 & 250 & 27 \\
+1962 & 386{,}627 & 2{,}011 & 252 & 41 \\
+1963 & 496{,}372 & 2{,}079 & 251 & 84 \\
+1964 & 511{,}720 & 2{,}118 & 253 & 71 \\
+1965 & 520{,}835 & 2{,}168 & 252 & 78 \\
+1966 & 527{,}017 & 2{,}195 & 252 & 90 \\
+1967 & 527{,}644 & 2{,}231 & 251 & 128 \\
+1968 & 474{,}200 & 2{,}259 & 226 & 141 \\
+1969 & 542{,}013 & 2{,}319 & 250 & 87 \\
+1970 & 576{,}132 & 2{,}376 & 254 & 69 \\
+1971 & 591{,}449 & 2{,}464 & 253 & 57 \\
+1972 & 642{,}567 & 5{,}472 & 251 & 57 \\
+1973 & 1{,}316{,}991 & 5{,}621 & 252 & 463 \\
+1974 & 1{,}208{,}592 & 5{,}047 & 253 & 286 \\
+1975 & 1{,}166{,}904 & 4{,}872 & 253 & 173 \\
+1976 & 1{,}179{,}741 & 4{,}928 & 253 & 174 \\
+1977 & 1{,}175{,}920 & 4{,}911 & 252 & 239 \\
+1978 & 1{,}150{,}027 & 4{,}883 & 252 & 300 \\
+1979 & 1{,}143{,}569 & 4{,}832 & 253 & 290 \\
+1980 & 1{,}156{,}410 & 5{,}018 & 253 & 291 \\
+1981 & 1{,}238{,}369 & 5{,}377 & 253 & 269 \\
+1982 & 1{,}272{,}540 & 5{,}427 & 253 & 352 \\
+1983 & 1{,}326{,}973 & 6{,}002 & 253 & 321 \\
+1984 & 1{,}456{,}369 & 6{,}264 & 253 & 443 \\
+1985 & 1{,}443{,}123 & 6{,}326 & 252 & 544 \\
+1986 & 1{,}481{,}286 & 6{,}697 & 253 & 641 \\
+1987 & 1{,}574{,}086 & 6{,}826 & 253 & 488 \\
+1988 & 1{,}564{,}697 & 6{,}743 & 253 & 666 \\
+1989 & 1{,}493{,}742 & 6{,}446 & 252 & 559 \\
+1990 & 1{,}467{,}006 & 6{,}254 & 253 & 514 \\
+1991 & 1{,}440{,}977 & 6{,}233 & 253 & 455 \\
+1992 & 1{,}478{,}651 & 6{,}412 & 254 & 491 \\
+1993 & 1{,}539{,}841 & 6{,}772 & 253 & 342 \\
+1994 & 1{,}667{,}086 & 7{,}165 & 252 & 419 \\
+1995 & 1{,}710{,}657 & 7{,}512 & 252 & 538 \\
+1996 & 1{,}824{,}477 & 7{,}993 & 254 & 556 \\
+1997 & 1{,}881{,}698 & 8{,}140 & 253 & 702 \\
+1998 & 1{,}831{,}092 & 7{,}941 & 252 & 922 \\
+1999 & 1{,}707{,}862 & 7{,}617 & 252 & 913 \\
+2000 & 1{,}652{,}438 & 7{,}235 & 252 & 858 \\
+2001 & 1{,}481{,}259 & 6{,}523 & 248 & 836 \\
+2002 & 1{,}365{,}683 & 5{,}809 & 252 & 559 \\
+2003 & 1{,}262{,}591 & 5{,}404 & 252 & 485 \\
+2004 & 1{,}221{,}209 & 5{,}197 & 252 & 363 \\
+2005 & 1{,}206{,}897 & 5{,}140 & 252 & 371 \\
+2006 & 1{,}183{,}247 & 5{,}055 & 251 & 345 \\
+2007 & 1{,}164{,}285 & 5{,}037 & 251 & 432 \\
+2008 & 1{,}134{,}682 & 4{,}733 & 253 & 389 \\
+2009 & 1{,}053{,}312 & 4{,}455 & 252 & 341 \\
+2010 & 1{,}011{,}678 & 4{,}262 & 252 & 314 \\
+2011 & 973{,}266 & 4{,}085 & 252 & 285 \\
+2012 & 932{,}180 & 3{,}936 & 250 & 262 \\
+2013 & 917{,}614 & 3{,}890 & 252 & 228 \\
+2014 & 938{,}341 & 3{,}973 & 252 & 185 \\
+2015 & 949{,}553 & 3{,}996 & 252 & 233 \\
+2016 & 923{,}207 & 3{,}902 & 252 & 283 \\
+2017 & 902{,}320 & 3{,}827 & 251 & 246 \\
+2018 & 901{,}468 & 3{,}811 & 251 & 208 \\
+2019 & 905{,}830 & 3{,}813 & 252 & 222 \\
+2020 & 911{,}884 & 3{,}916 & 253 & 174 \\
+2021 & 1{,}026{,}707 & 4{,}555 & 252 & 188 \\
+2022 & 1{,}105{,}111 & 4{,}606 & 251 & 321 \\
+2023 & 1{,}040{,}137 & 4{,}416 & 250 & 396 \\
+2024 & 986{,}190 & 4{,}162 & 252 & 354 \\
+2025 & 929{,}556 & 3{,}962 & 250 & 299 \\
+\end{longtable}
+
+\section{变量字典}
+
+\subsection{变量一览}
+
+表 \ref{tab:dict} 列出主表的 33 个变量。“类型”一栏中，\emph{原始}表示直接取自 CRSP，\emph{派生}表示由原始变量计算（公式见第 \ref{sec:formulas} 节），
+\emph{外生}表示来自外部基准。
+
+\begin{longtable}{>{\raggedright\arraybackslash}p{1.9cm} >{\raggedright\arraybackslash}p{1.3cm} >{\raggedright\arraybackslash}p{1.5cm} >{\raggedright\arraybackslash}p{2.6cm} >{\raggedright\arraybackslash}p{6.6cm}}
+\caption{变量字典}\label{tab:dict}\\
+\toprule
+变量 & 类型 & 单位 & CRSP 来源 & 含义与说明 \\
+\midrule
+\endfirsthead
+\toprule
+变量 & 类型 & 单位 & CRSP 来源 & 含义与说明 \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+\multicolumn{5}{l}{\textbf{标识}}\\
+\var{permno} & 原始 & -- & \var{permno} & CRSP 永久证券代码。\textbf{用它作为股票标识}，不随更名、转板变化 \\
+\var{permco} & 原始 & -- & \var{permco}（属性表） & CRSP 永久公司代码。同一公司的多类股票（如 GOOGL/GOOG）\var{permco} 相同 \\
+\var{date} & 原始 & 日期 & \var{dlycaldt} & 交易日 \\
+\var{ticker} & 原始 & -- & \var{ticker}（属性表） & 当天的股票代码。会变更，也会被其他公司重复使用，不能作为标识 \\
+\var{primary-}\newline\var{exch} & 原始 & -- & \var{primaryexch} & 主交易所：N = NYSE，A = AMEX，Q = NASDAQ \\
+\var{exchcd} & 派生 & -- & -- & 旧版交易所代码：1 = NYSE，2 = AMEX，3 = NASDAQ \\
+\var{siccd} & 原始 & -- & \var{siccd}（属性表） & 当时的历史 SIC 行业代码（整数）。行业分类、剔除金融业时优先用它 \\
+\var{security-}\newline\var{begdt} & 原始 & 日期 & \var{securitybegdt} & 该证券在 CRSP 中的首个交易日，可用于剔除新上市股票 \\
+\var{prcflg} & 原始 & -- & \var{dlyprcflg} & 价格类型：TR = 当天有成交；BA = 无成交，价格为收盘买卖报价均值 \\
+\multicolumn{5}{l}{\textbf{价格（未复权）}}\\
+\var{prc} & 原始 & 美元 & \var{dlyprc} & 收盘价；BA 日为买卖报价均值。$\le 0$ 已设为缺失 \\
+\var{open} & 原始 & 美元 & \var{dlyopen} & 开盘价；BA 日缺失 \\
+\var{high} & 原始 & 美元 & \var{dlyhigh} & 最高价；BA 日缺失；原始记录 \var{high} $<$ \var{low} 的行置为缺失 \\
+\var{low} & 原始 & 美元 & \var{dlylow} & 最低价；BA 日缺失；同上 \\
+\var{close} & 原始 & 美元 & \var{dlyclose} & 收盘成交价；TR 日与 \var{prc} 相同，BA 日缺失 \\
+\multicolumn{5}{l}{\textbf{复权}}\\
+\var{cfacpr} & 原始 & 倍数 & \var{dlycumfacpr} & 累计价格复权因子，以该股票最后一个交易日为 1 \\
+\var{cfacshr} & 原始 & 倍数 & \var{dlycumfacshr} & 累计股数复权因子；约 5\% 的行与 \var{cfacpr} 不同（分拆、配股等） \\
+\var{adjprc} & 派生 & 美元 & -- & 复权收盘价 $=\text{prc}/\text{cfacpr}$ \\
+\var{adjopen} & 派生 & 美元 & -- & 复权开盘价 $=\text{open}/\text{cfacpr}$ \\
+\var{adjhigh} & 派生 & 美元 & -- & 复权最高价 $=\text{high}/\text{cfacpr}$ \\
+\var{adjlow} & 派生 & 美元 & -- & 复权最低价 $=\text{low}/\text{cfacpr}$ \\
+\var{adjclose} & 派生 & 美元 & -- & 复权收盘成交价 $=\text{close}/\text{cfacpr}$ \\
+\multicolumn{5}{l}{\textbf{收益}}\\
+\var{ret} & 原始 & 小数 & \var{dlyret} & CRSP 日总收益，含分红再投资，已处理拆股等公司行为 \\
+\var{delret} & 原始/派生 & 小数 & \var{delret}（退市表） & 退市收益，只在退市前最后一个交易日非缺失；缺失的业绩原因退市补 $-0.30$ \\
+\var{delret_-}\newline\var{imputed} & 派生 & 布尔 & -- & \var{True} 表示该行 \var{delret} 是补的 $-0.30$。CRSP 原值也可能恰好是 $-0.30$，因此要区分填补值必须用这一列，不能看数值。做退市收益敏感性分析（如改用 $-55\%$ 或剔除填补样本）时使用 \\
+\var{tot_ret} & 派生 & 小数 & -- & 含退市收益的总收益。\textbf{回测用这一列} \\
+\var{rf} & 外生 & 小数 & \var{ff.factors_daily}\newline 的 \var{rf} & 日无风险利率（1 个月国库券） \\
+\var{exret} & 派生 & 小数 & -- & 超额收益 $=\text{tot\_ret}-\text{rf}$ \\
+\multicolumn{5}{l}{\textbf{交易与规模}}\\
+\var{vol} & 原始 & 股 & \var{dlyvol} & 成交量，CRSP 原值（未做 NASDAQ 调整）；BA 日为 0 \\
+\var{turnover} & 派生 & 比例 & -- & 日换手率，已做 NASDAQ 调整 \\
+\var{shrout} & 原始 & 千股 & \var{shrout} & 流通股数 \\
+\var{mktcap} & 派生 & 千美元 & -- & 当日市值 $=\text{prc}\times\text{shrout}$ \\
+\var{permco_-}\newline\var{mktcap} & 派生 & 千美元 & -- & 公司级当日市值：同一 \var{permco} 下所有池内普通股的 \var{mktcap} 之和。与 Compustat 合并报表数据相除（如 B/M）时用这一列 \\
+\var{mvel1} & 派生 & 百万美元 & -- & 上一交易日市值，用作加权权重。上一交易日无记录或价格缺失时为缺失 \\
+\end{longtable}
+
+\subsection{取值范围}
+
+表 \ref{tab:stats} 给出主要数值变量的缺失比例和分位数，\textbf{统计的是 2000--2025 年的样本}（数据扩展到 1958 年之前计算；扩展前后这一时段的数据逐行一致）。未标注的变量统计 2000--2025 全部行；标 $^\dagger$ 的变量统计 2000、2003、2012、2025 四年的抽样。
+1958--1999 年的数据中无成交日（BA）比例更高，\var{open}、\var{high}、\var{low} 的缺失率也高得多（见样本概况）。
+
+\begin{table}[htbp]
+\centering
+\caption{数值变量的分布}
+\label{tab:stats}
+\small
+\begin{tabular}{lrrrrrrr}
+\toprule
+变量 & 缺失\% & 最小 & 0.1\% & 1\% & 中位数 & 99\% & 99.9\% \\
+\midrule
+\var{prc} & 0.00 & 0.0006 & 0.11 & 0.33 & 14.82 & 262.85 & 1{,}349.52 \\
+\var{open} & 3.07 & 0.0001 & 0.11 & 0.33 & 15.12 & 265.98 & 1{,}395.04 \\
+\var{high} & 3.02 & 0.0014 & 0.12 & 0.35 & 15.42 & 269.56 & 1{,}414.31 \\
+\var{low} & 3.02 & 0.0001 & 0.10 & 0.31 & 14.85 & 262.34 & 1{,}373.28 \\
+\var{ret} & 0.00 & $-0.954$ & $-0.253$ & $-0.116$ & 0.000 & 0.135 & 0.361 \\
+\var{tot_ret} & 0.00 & $-1.000$ & $-0.257$ & $-0.116$ & 0.000 & 0.135 & 0.361 \\
+\var{delret}（非缺失部分） & 99.97 & $-1.000$ & $-0.999$ & $-0.857$ & 0.000 & 0.424 & 2.500 \\
+\var{exret}$^\dagger$ & 0.00 & -- & $-0.278$ & $-0.133$ & $-0.0002$ & 0.161 & 0.411 \\
+\var{rf}$^\dagger$ & 0.00 & 0.0000 & 0.0000 & 0.0000 & 0.0002 & 0.0003 & 0.0003 \\
+\var{cfacpr}$^\dagger$ & 0.00 & -- & 0.000002 & 0.008 & 1.000 & 8.000 & 32.000 \\
+\var{adjprc}$^\dagger$ & 0.00 & -- & 0.13 & 0.47 & 12.50 & 1{,}018 & $1.8\times10^{6}$ \\
+\var{turnover}$^\dagger$ & 0.00 & 0.0000 & 0.0000 & 0.0000 & 0.0032 & 0.0765 & 0.6747 \\
+\var{vol} & 0.00 & 0 & 0 & 0 & 154{,}773 & $1.54\times10^{7}$ & $6.68\times10^{7}$ \\
+\var{shrout} & 0.00 & 9 & 768 & 1{,}525 & 30{,}867 & $1.48\times10^{6}$ & $6.24\times10^{6}$ \\
+\var{mktcap} & 0.00 & 14.1 & 1{,}339 & 4{,}035 & 368{,}846 & $9.52\times10^{7}$ & $3.92\times10^{8}$ \\
+\var{mvel1} & 0.005 & 0.014 & 1.35 & 4.04 & 368.8 & 95{,}133 & 391{,}414 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{需要注意的取值。}
+\begin{itemize}
+  \item \var{prc} 最大值约 80 万美元（Berkshire Hathaway A 股），属正常值。约 4.9\% 的行 \var{prc} $<1$，约 24.0\% 的行 \var{prc} $<5$。
+  \item \var{ret} 有 2{,}633 行 $|\text{ret}|>1$，9 行 $\text{ret}>10$（最大 39.7），多为极低价股的反弹或并股，属 CRSP 原值。
+  \item \var{vol} = 0 的 711{,}959 行全部是 BA 日（当天无成交）。
+  \item \var{turnover} $>1$（一天换手超过全部流通股）共 15{,}319 行，多为流通股数极少或数据滞后的股票。
+  \item \var{cfacpr} 可以小于 1 或远大于 1：之后有并股的股票，历史因子很小，复权价格因而很大（\var{adjprc} 的 99.9\% 分位达 $10^{6}$ 量级）。
+        复权价格只适合在同一只股票内部比较，不要在横截面上比较绝对水平（见第 \ref{sec:adjuse} 节）。
+  \item \var{delret} 共 9{,}176 个非缺失值，其中 318 个为补的 $-0.30$。
+\end{itemize}
+
+\subsection{派生指标的计算公式}
+\label{sec:formulas}
+
+\begin{table}[htbp]
+\centering
+\caption{派生指标与所用基准}
+\label{tab:formulas}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{2.0cm} >{\raggedright\arraybackslash}p{6.2cm} X}
+\toprule
+变量 & 公式 & 说明 / 外生基准 \\
+\midrule
+\var{exchcd} & N $\to$ 1，A $\to$ 2，Q $\to$ 3 & 映射自 \var{primaryexch} \\
+\var{mktcap} & $\text{prc}_{i,t}\times\text{shrout}_{i,t}$ & 千美元 \\
+\var{mvel1} & $\text{mktcap}_{i,\tau(t)}/1000$，仅当上一条记录日期为 $\tau(t)$ & 百万美元；$\tau(t)$ 为全市场上一交易日 \\
+\var{turnover} & $\dfrac{\text{vol}_{i,t}/\kappa_{i,t}}{1000\,\text{shrout}_{i,t}}$ & $\kappa$ 为 NASDAQ 调整系数（Gao \& Ritter 2010），见式 \eqref{eq:turnover} \\
+\var{adj*} & $P_{i,t}/\text{cfacpr}_{i,t}$ & 前复权，以最后交易日为基准；只调整拆股和送股 \\
+\var{delret} & CRSP 值；缺失且为业绩原因退市时 $=-0.30$ & Shumway (1997) \\
+\var{tot_ret} & $(1+\text{ret})(1+\text{delret})-1$，无退市时 $=\text{ret}$ & 退市当日 \\
+\var{exret} & $\text{tot\_ret}_{i,t}-\text{rf}_t$ & 外生基准：\var{ff.factors_daily.rf} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{外生基准：Fama-French 日频因子}
+
+\var{ff_factors_daily.parquet} 每个交易日一行，全部为小数（日收益）：
+
+\begin{table}[htbp]
+\centering
+\caption{\texttt{ff\_factors\_daily.parquet} 的变量（2000--2025 年分布；文件本身覆盖 1958--2025）}
+\label{tab:ff}
+\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{1.3cm} X rrrr}
+\toprule
+变量 & 含义 & 均值 & 标准差 & 最小 & 最大 \\
+\midrule
+\var{date} & 交易日 & & & & \\
+\var{mktrf} & 市场超额收益：CRSP 全市场市值加权收益 $-$ rf & 0.00032 & 0.01239 & $-0.1201$ & 0.1136 \\
+\var{smb} & 规模因子：小盘股组合 $-$ 大盘股组合 & 0.00004 & 0.00643 & $-0.0449$ & 0.0545 \\
+\var{hml} & 价值因子：高账面市值比组合 $-$ 低账面市值比组合 & 0.00010 & 0.00780 & $-0.0503$ & 0.0673 \\
+\var{umd} & 动量因子：过去赢家组合 $-$ 过去输家组合 & 0.00012 & 0.01067 & $-0.1439$ & 0.0712 \\
+\var{rf} & 日无风险利率（1 个月国库券） & 0.00008 & 0.00009 & 0.0000 & 0.0003 \\
+\var{mkt} & 市场总收益 $=\text{mktrf}+\text{rf}$ & & & & \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+用途：(1) 用 \var{rf} 计算超额收益（已并入主表）；(2) 用 \var{mkt} 作为策略的基准收益；(3) 把策略超额收益对 \var{mktrf}、\var{smb}、\var{hml}、\var{umd}
+做时间序列回归，得到 CAPM、FF3 或 Carhart 四因子 $\alpha$：
+\begin{equation}
+r^{p}_t-\text{rf}_t=\alpha+\beta_1\,\text{mktrf}_t+\beta_2\,\text{smb}_t+\beta_3\,\text{hml}_t+\beta_4\,\text{umd}_t+\varepsilon_t .
+\end{equation}
+
+\section{回测使用指南}
+\label{sec:backtest}
+
+\subsection{应该用哪一列}
+
+\begin{itemize}
+  \item \textbf{收益：}用 \var{tot_ret}（或其超额收益 \var{exret}），不要用 \var{ret}，否则退市股票的亏损会被遗漏。
+        也不要用收盘价自己计算收益：价格未复权，且不含分红。
+  \item \textbf{权重：}市值加权用 \var{mvel1}。它是 $t-1$ 日收盘的市值，在 $t$ 日开盘前已知，不会引入前视偏差。
+        \var{mvel1} 可能缺失（见第 \ref{sec:finaldrop} 节），确定权重时先过滤；但已持有股票当天的 \var{tot_ret} 仍要计入。
+  \item \textbf{股票标识：}用 \var{permno}，不用 \var{ticker}。
+  \item \textbf{价格类信号：}技术指标用 \var{adj*} 复权价格，否则拆股会产生虚假信号；具体限制见第 \ref{sec:adjuse} 节。
+  \item \textbf{价格筛选：}截面上按价格水平筛选（如剔除低价股）只能用未复权的 \var{prc}，见第 \ref{sec:adjuse} 节。
+  \item \textbf{交易日历：}用主表中的 \var{date} 去重，与 FF 因子文件一致。
+\end{itemize}
+
+\subsection{避免前视偏差}
+
+$t$ 日的持仓只能使用 $t-1$ 日收盘及以前的信息。按以下方式对齐即可：
+\begin{lstlisting}[style=py]
+df = df.sort_values(["permno", "date"])
+# 用 t-1 日的信号决定 t 日持仓；shift 在每只股票内部进行
+df["signal_lag"] = df.groupby("permno")["signal"].shift(1)
+# 注意：shift(1) 取的是上一条记录，若中间有缺口（停牌等），需要像 mvel1 一样检查日期是否连续
+\end{lstlisting}
+
+市值加权组合收益：
+\begin{equation}
+r^{p}_t=\frac{\sum_{i\in P_t}\text{mvel1}_{i,t}\,\text{tot\_ret}_{i,t}}{\sum_{i\in P_t}\text{mvel1}_{i,t}},
+\end{equation}
+其中组合成分 $P_t$ 必须只依据 $t-1$ 日及以前的信息确定，且要求 $\text{mvel1}_{i,t}$ 非缺失。
+每日再平衡的市值加权组合可以直接这样计算：
+\begin{lstlisting}[style=py]
+w = df[df["mvel1"].notna()]          # 只在 mvel1 非缺失时确定权重
+w = w[w["in_portfolio"]]             # in_portfolio 必须只用 t-1 日及以前的信息生成
+port_ret = (w["mvel1"] * w["tot_ret"]).groupby(w["date"]).sum() / w.groupby("date")["mvel1"].sum()
+\end{lstlisting}
+低频调仓（如每月调仓、期间持有不动）时，权重在调仓日确定，持有期内每天都要用持仓股票的 \var{tot_ret} 更新组合净值，
+不能因为某天 \var{mvel1} 缺失就丢掉该股票当天的收益。
+
+\subsection{复权价格的正确用法}
+\label{sec:adjuse}
+
+\var{adj*} 是只含拆股和送股的前复权价格（见第 \ref{sec:cumfac} 节）。使用时注意三点：
+
+\paragraph{1. 截面筛选只能用 \texorpdfstring{\texttt{prc}}{prc}，不能用 \texorpdfstring{\texttt{adjprc}}{adjprc}。}
+$\text{adjprc}_{i,t}=\text{prc}_{i,t}/\text{cfacpr}_{i,t}$，而 $\text{cfacpr}_{i,t}$ 取决于 $t$ 日\textbf{之后}是否发生拆股。
+例如某股票在 2024 年 1 拆 10，它在 2010 年的 \var{cfacpr} 为 10，\var{adjprc} 只有当时实际价格的十分之一。
+用 \var{adjprc} 做“剔除 5 美元以下股票”之类的筛选，会根据未来的拆股决定过去的股票池，引入前视偏差。
+同理，任何与价格\textbf{水平}有关的截面比较都应使用 \var{prc}。
+
+\paragraph{2. 不能用复权价的涨跌幅计算收益。}
+\var{cfacpr} 不调整现金分红，\var{adjprc} 的涨跌幅相当于不含分红的价格收益，会漏掉股息，除息日还会出现下跳。
+计算收益、动量或净值曲线，一律用 \var{tot_ret}：
+\begin{equation}
+\text{TRI}_{i,t}=\prod_{s\le t}\left(1+\text{tot\_ret}_{i,s}\right),
+\end{equation}
+即包含分红和退市收益的全收益指数，按定义没有除息跳空。
+\begin{lstlisting}[style=py]
+df = df.sort_values(["permno", "date"])
+df["tri"] = df.groupby("permno")["tot_ret"].transform(lambda r: (1 + r).cumprod())
+\end{lstlisting}
+注意：停牌或离开股票池期间的收益不在数据中，\var{tri} 在缺口处会直接接上。
+
+\paragraph{3. 适合使用复权价格的场景。}
+复权价格最适合计算\textbf{短窗口内的无量纲量价特征}，此时基准缩放因子在分子分母中约掉：
+\begin{itemize}
+  \item 日内振幅 $(\text{adjhigh}-\text{adjlow})/\text{adjopen}$、K 线实体与上下影线比例、收盘在当日区间中的位置等；
+  \item 跨越拆股日的短期均线、布林带、ATR 等，按当前价格归一化后使用，例如收盘价与 20 日均线之比：
+        \[ \text{adjclose}_{t}\,/\,\text{MA}_{20}(\text{adjclose})_{t} . \]
+\end{itemize}
+同一日内的比例（如日内振幅）用未复权价格和复权价格结果完全相同；只有窗口跨越拆股日时才需要用复权价格。
+窗口跨越除息日时，复权价仍有一个小的下跳，对短窗口指标影响通常很小；对分红敏感的指标可改用 \var{tri} 构造。
+
+\paragraph{需要后复权时。} 后复权以上市初的价格为基准，可用 $\text{prc}_{i,t}\times\text{cfacpr}_{i,t_0}/\text{cfacpr}_{i,t}$ 计算，
+其中 $t_0$ 为该股票在数据中的第一天。它同样只调整拆股和送股，也不能用于截面价格筛选。
+
+\subsection{常用的额外过滤}
+
+本数据没有做以下过滤，可按策略需要自行添加（过滤条件同样只能用 $t-1$ 日的信息）：
+\begin{itemize}
+  \item \textbf{低价股：}上一交易日 $\text{prc}<5$ 美元的股票交易成本高、收益噪声大，常被排除。
+  \item \textbf{小盘股：}例如剔除市值低于 NYSE 市值 20\% 分位的股票（NYSE 分位可用 \var{exchcd} = 1 计算）。
+  \item \textbf{可交易性：}上一交易日 \var{prcflg} = 'BA' 或 \var{vol} = 0 表示无成交，实际可能无法按收盘价成交。
+  \item \textbf{极端收益：}$|\text{ret}|>1$ 的行可核对或做缩尾（winsorize），但不要删除，否则会引入偏差。
+\end{itemize}
+
+\subsection{已知的局限}
+
+\begin{itemize}
+  \item 收益按收盘价计算，没有考虑交易成本、买卖价差和冲击成本。
+  \item 退市收益假设在最后一个交易日收盘时得到；实际处置可能需要数天到数周。
+  \item 每只股票进入股票池的第一天保留在数据中，但 \var{mvel1} 缺失，不能参与当天的市值加权。
+  \item 月中退市或月末停牌的股票，当月最后一个交易日没有记录。做月度再平衡时，这类股票不应在该月末建仓（但当月收益要计入上月末形成的组合）。
+  \item 复权因子以最后交易日为基准，CRSP 更新后会变化（见第 \ref{sec:cumfac} 节），不同版本的复权价格不能混用。
+  \item NASDAQ 成交量调整只反映在 \var{turnover} 中，\var{vol} 为原值。
+  \item 本数据截止 2025-12-31；CRSP 通常每年更新一次。重新运行 \var{DataExtraction.py} 即可增量下载新月份，并重新清洗。
+\end{itemize}
+
+%======================================================================
+\part{Compustat 财报与特征构建}
+%======================================================================
+
+本部分的数据用于构建公司基本面特征（如 IPCA 的工具变量）。所有文件在 \var{IPCA/} 目录下，由三个脚本依次生成：
+\begin{enumerate}
+  \item \var{01_download_raw.py}：从 WRDS 下载原始表到 \var{raw/}，不做任何处理。
+  \item \var{03_clean_compustat.py}：读取 \var{raw/}，对季度表去重、单季化，结果写到 \var{clean/}。
+  \item \var{02_build_link.py}：用历史 CUSIP 自建 Compustat--CRSP 链接表 \var{link.parquet}（依赖清洗后的财报，所以在 03 之后运行）。
+  \item \var{diag_coverage.py}：统计链接覆盖率，写到 \var{clean/coverage_report.txt}。
+\end{enumerate}
+
+\section{数据来源与文件}
+
+\subsection{来源}
+
+Compustat North America 是标普提供的上市公司财报数据库，通过 WRDS 的 \var{comp} schema 访问。下载时统一加了四个条件
+\var{indfmt = 'INDL'}、\var{datafmt = 'STD'}、\var{popsrc = 'D'}、\var{consol = 'C'}，即工业格式、标准化数据、北美公司、合并报表口径，
+这是文献的通行做法，保证每个 (\var{gvkey}, \var{datadate}) 原则上只有一条记录。下载区间为财报期末 \var{datadate} 在 1958-01-01 至 2025-12-31 之间（季度表在 Compustat 中最早从 1961-03 开始）。
+起点比回测样本早，是为了给特征留出“预热期”：年报要滞后 6 个月才可用，增长率类特征还需要上一期数据，起点太晚会使样本前一两年的基本面特征大面积缺失。
+
+需要注意两点：
+\begin{itemize}
+  \item \textbf{重述后的数据。} 标准 Compustat 在公司重述财报后会覆盖原值，因此数据中的数字不一定是当时市场看到的数字。
+        不重述的版本是 Point-in-Time（\var{comp_pit}），本校未订阅。这是文献中多数研究的共同局限，一般在论文中说明即可。
+  \item \textbf{单位。} Compustat 的金额以\textbf{百万美元}计，股数以\textbf{百万股}计；CRSP 主表的 \var{mktcap} 以千美元计，\var{mvel1} 以百万美元计。
+        两者合并计算比率时必须统一单位。
+\end{itemize}
+
+\subsection{文件}
+
+\begin{table}[htbp]
+\centering
+\caption{Compustat 相关文件（均在 \texttt{IPCA/} 下）}
+\label{tab:compfiles}
+\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{4.6cm} >{\raggedright\arraybackslash}p{2.6cm} X}
+\toprule
+文件 & 规模 & 内容 \\
+\midrule
+\var{clean/comp_fundq.parquet} & 1{,}655{,}260 行 $\times$ 55 列 & \textbf{季度财报（清洗后，使用这个）}。1961-03 至 2025-12，主键 (\var{gvkey}, \var{datadate}) 唯一 \\
+\var{clean/comp_funda.parquet} & 464{,}878 行 $\times$ 50 列 & \textbf{年度财报（清洗后，使用这个）}。1958-01 至 2025-12，主键 (\var{gvkey}, \var{datadate}) 唯一 \\
+\var{link.parquet} & 25{,}262 行 & Compustat \var{gvkey} 与 CRSP \var{permno} 的链接表，见第 \ref{sec:link} 节 \\
+\var{clean/coverage_report.txt} & -- & 链接覆盖率报告，见第 \ref{sec:link} 节 \\
+\var{raw/comp_company.parquet} & 58{,}767 行 & 公司静态信息：行业代码、财年结束月、注册国、上市状态 \\
+\var{raw/comp_security.parquet} & 78{,}240 行 & Compustat 证券级信息（\var{gvkey}, \var{iid}）：CUSIP、ticker、证券类型（建链接表用） \\
+\var{raw/comp_sec_history.parquet} & 336{,}086 行 & Compustat 证券属性历史，含美国主证券标记 \var{PRIHISTUSA}（建链接表用） \\
+\var{raw/comp_names.parquet} & 47{,}239 行 & Compustat 公司名称与年份区间 \\
+\var{raw/crsp_secinfo.parquet} & 190{,}193 行 & CRSP 证券属性区间表（建链接表用，含 \var{permco}、历史 \var{siccd}） \\
+\var{raw/ff_fivefactors.parquet} & 15{,}731 行 & FF 五因子日频（1963-07 起）：\var{mktrf}、\var{smb}、\var{hml}、\var{rmw}、\var{cma}、\var{umd}、\var{rf}、\var{mkt}，小数，float64 \\
+\var{raw/crsp_dsi.parquet} & 16{,}865 行 & CRSP 市场指数日收益；\textbf{只到 2024-12-31}（WRDS 上该表未更新），2025 年用 FF 因子的 \var{mkt} \\
+\var{raw/comp_fundq.parquet} 等 & -- & 下载的原始文件，\textbf{只读，不要修改}。清洗只在 \var{clean/} 的拷贝上进行 \\
+\var{raw_backup_1958/} & -- & 当前原始文件与 \var{link.parquet} 的只读备份，附 \var{SHA256SUMS.txt} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+CRSP 主表的备份在 \var{Data/backup/}（1958--2025 版的 \var{crsp_clean_daily.parquet}、\var{ff_factors_daily.parquet}，只读，附校验和）。
+如需确认文件未被改动，在备份目录运行 \var{sha256sum -c SHA256SUMS.txt}。2000--2025 旧版本的数据、旧版手册和清洗日志已移到维护者本地的归档目录，不随数据分发。
+
+%----------------------------------------------------------------------
+\section{Compustat--CRSP 链接表}
+\label{sec:link}
+
+\subsection{为什么要自建}
+
+Compustat 用 \var{gvkey} 标识公司，CRSP 用 \var{permno} 标识股票，两者需要链接表才能合并。标准做法是使用 CRSP/Compustat Merged（CCM）的
+\var{ccmxpf_lnkhist}（CIZ 中改名为 \var{linkhistory}），但本校未订阅 CCM。因此按 WRDS 官方示例“Merge Compustat and CRSP by cusip”的思路，
+用 8 位 CUSIP 自建链接表。以 CRSP 证券属性区间（\var{crsp_secinfo} 的每一行）为单位，判断它属于哪个 Compustat 证券：
+\begin{enumerate}
+  \item \textbf{第一层，历史 CUSIP。} CRSP 区间当时的 CUSIP 与 Compustat 证券表 \var{comp_security} 中某个证券（\var{gvkey}, \var{iid}）的 CUSIP 一致，
+        且时间上与该公司的财报存续期（首末 \var{datadate} 前后各放宽一年）有交集。
+  \item \textbf{第二层，表头 CUSIP。} Compustat 只保存证券的当前 CUSIP。公司改名、合股、重组后更换了 CUSIP，更换前的 CRSP 区间在第一层匹配不上。
+        对这些区间，用 CRSP 的表头 CUSIP（\var{hdrcusip}，该股票最新的 CUSIP）再匹配一次。为防止把借壳前的另一家公司接进来，
+        只有该 (\var{gvkey}, \var{permno}) 已在第一层确认过，或该 \var{permno} 在第一层从未匹配过其他 \var{gvkey} 时，才接受这类匹配。
+  \item 一个 CRSP 区间匹配到多个 Compustat 证券时，依次按 ticker 一致、美国主证券（\var{comp_sec_history} 的 \var{PRIHISTUSA}）、普通股选一个。
+  \item 同一 \var{permno} 上连续属于同一 \var{gvkey} 的区间合并成一条链接，\var{gvkey} 变化时才另起一条。
+        改过 ticker 的公司因此不会被拆成几段；任一时点一个 \var{permno} 至多对应一个 \var{gvkey}（脚本中有断言检查）。
+\end{enumerate}
+早期版本直接用财报表头 CUSIP 匹配，以匹配上的首末财报日作为链接区间，并在同一公司既有 \var{LC} 又有 \var{LU} 时只保留 \var{LC} 那段，
+导致改过 CUSIP 或 ticker 的公司丢失大段早期历史（2000 年覆盖率只有约 31\%）。现在的做法已修正这些问题。
+
+\subsection{结构}
+
+每行是一段链接，字段为 \var{gvkey}、\var{permno}、\var{iid}、\var{linkdt}、\var{linkenddt}、\var{linktype}、\var{linkprim}、\var{match_method}、\var{n_intervals}。
+\textbf{使用时只保留 \var{datadate} 落在 [\var{linkdt}, \var{linkenddt}] 内的财报}（代码见第 \ref{sec:featguide} 节）。
+
+\begin{itemize}
+  \item [\var{linkdt}, \var{linkenddt}]：链接有效期，取 CRSP 属性区间与 Compustat 财报存续期的交集。
+  \item \var{linktype}：\var{LC} 表示链接期内至少有一段 ticker 也一致，\var{LU} 表示只有 CUSIP 一致，沿用 CCM 的语义。
+        共 \var{LC} 12{,}929 条、\var{LU} 12{,}333 条。\var{LU} 较多是因为 Compustat 的 ticker 是当前值，公司改过 ticker 后早期区间自然对不上，并不说明链接可疑。
+  \item \var{linkprim}：同一 \var{gvkey} 同时有多只股票（如 A/B 类股）时，主证券为 \var{'P'}，其余为 \var{'C'}；
+        先后接替的股票（旧股票退市后换了新 \var{permno}）在各自期间都是 \var{'P'}。任一时点每个 \var{gvkey} 至多一个 \var{'P'}（脚本中有断言检查）。
+        共 \var{'P'} 24{,}949 条、\var{'C'} 313 条。需要一对一链接时筛选 \var{linkprim = 'P'}。
+  \item \var{match_method}：\var{hist_cusip8}（只靠第一层）3{,}788 条，\var{hdr_cusip8}（只靠第二层）107 条，\var{hist+hdr_cusip8}（两层都有）21{,}367 条。
+  \item \var{n_intervals}：合并进这条链接的 CRSP 属性区间数。
+  \item 共覆盖 24{,}667 个 \var{gvkey}、24{,}714 个 \var{permno}。481 个 \var{permno} 先后链接过两个以上的 \var{gvkey}（时间互不重叠）。
+  \item 抽查只靠第二层匹配的链接，公司名称多为改名或反向并购后的延续实体（如 Transgenomic $\rightarrow$ Precipio）。
+\end{itemize}
+
+\subsection{覆盖率}
+
+以 CRSP 主表的“股票-月”为单位，统计当时能拿到一份可用季度财报的比例。口径与第 \ref{sec:featguide} 节的特征构建规则完全一致，没有前视：
+财报 \var{datadate} 在链接有效期内；季报在 \var{datadate} 加 4 个月的月末之后才可用，若实际公告日 \var{rdq} 更晚，推迟到 \var{rdq} 次日所在月的月末；
+可用后最多沿用 12 个月；当时最新的那份季报 \var{atq} 非缺失才算“有财报”（与回测引擎取最新报表的做法一致，不会为了凑覆盖率去找更早的、有 \var{atq} 的报表）。
+由 \var{IPCA/diag_coverage.py} 生成，完整逐年结果见 \var{clean/coverage_report.txt}。
+（早期版本报告的 89.5\% 没有扣除披露滞后、没有限制链接有效期，且包含基金，偏高；此后一版先筛掉 \var{atq} 缺失的报表再取最新，也略偏高。）
+
+\begin{table}[htbp]
+\centering
+\caption{链接覆盖率（股票-月有可用季报的比例）}
+\label{tab:linkcov}
+\small
+\begin{tabular}{lr@{\hspace{3em}}lr}
+\toprule
+\multicolumn{2}{c}{按时期} & \multicolumn{2}{c}{按年} \\
+\cmidrule(r){1-2}\cmidrule(l){3-4}
+1958--2025 全部 & 69.4\% & 1975 & 26.6\% \\
+1963--2025 & 70.8\% & 1985 & 73.7\% \\
+2000--2025 & 91.3\% & 1995 & 85.5\% \\
+ & & 2000 & 87.6\% \\
+ & & 2010 & 93.1\% \\
+ & & 2019（最高） & 93.8\% \\
+ & & 2022 & 85.1\% \\
+ & & 2025 & 90.8\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{1980 年以前季报覆盖低，是数据本身的问题，不是链接问题。} Compustat 早期季报的总资产 \var{atq} 大量缺失：
+1960--1969 年只有约 5\% 的季报有 \var{atq}，1970--1974 年约 26\%，1975 年以后才稳定在 85\% 以上（销售收入 \var{saleq} 则一直在 80\% 以上）。
+因此季报口径的覆盖率在 1972 年之前几乎为 0，1972--1975 年为 13\%--27\%，1976--1981 年约 42\%--48\%，1983 年后才超过 70\%。
+\textbf{1980 年代之前的特征应以年报为主}：同样口径下（年报滞后 6 个月，沿用 12 个月）有年报总资产的股票-月比例为 1963 年 41\%、1970 年 72\%、1980 年 74\%、2000 年 83\%、2010 年 92\%，1963--2025 合计 78\%。
+
+按 \var{permno} 计，CRSP 中 79.0\% 的股票至少有一段链接；已退市股票为 76.8\%，与整体相差不大，说明退市股票没有被系统性地遗漏。
+匹配不上的 Compustat 公司主要是外国公司和从未在 CRSP 中出现的公司，这些本来就不在股票池内。
+在论文中可以如实报告上述覆盖率，并说明链接方法。日后如获得 CCM 权限，替换 \var{link.parquet} 即可，下游代码不用改。
+
+%----------------------------------------------------------------------
+\section{清洗}
+\label{sec:compclean}
+
+\var{03_clean_compustat.py} 只读取 \var{raw/}，结果写到 \var{clean/}，按以下顺序处理。
+
+\subsection{类型转换}
+Compustat 的数值字段在 parquet 中是定点小数（decimal），pandas 读出来是 Python \var{Decimal} 对象，计算很慢且不能与 float 混算。
+两张表的数值字段统一转为 \var{float64}。
+
+\subsection{季度现金流单季化}
+\label{sec:ytd}
+Compustat 季度表中的利润表项目（\var{saleq}、\var{cogsq}、\var{niq}、\var{ibq} 等）是单季值，
+但现金流量表项目只有\textbf{财年内累计值}（YTD，字段名以 \var{y} 结尾），例如 \var{oancfy} 在第 3 季度是前三个季度经营现金流之和。
+脚本把两项现金流差分成单季值：
+\begin{equation}
+\text{oancfq}_{q}=
+\begin{cases}
+\text{oancfy}_{q}, & \text{fqtr}=1,\\
+\text{oancfy}_{q}-\text{oancfy}_{q-1}, & \text{fqtr}=2,3,4 \text{ 且上一季度存在},\\
+\text{缺失}, & \text{其他},
+\end{cases}
+\end{equation}
+\var{capxq} 同理；分红 \var{dvy} 也按同样规则差分为 \var{dvq}。“上一季度”要求 \var{gvkey}、\var{fyr}、\var{fyearq} 相同且 \var{fqtr} 恰好小 1。上一季度缺失时差分无法进行，
+\var{oancfq} 因此比 \var{oancfy} 少 59{,}573 个非缺失值，\var{capxq} 少 62{,}750 个，\var{dvq} 少 60{,}410 个。
+
+\paragraph{负的单季资本开支。} 差分得到的 \var{capxq} 约 2.2\%（24{,}260 行）为负，来自公司在年内追溯调整或重分类前几个季度的 \var{capxy}。
+清洗时保留原值，构建投资类特征时可按研究设计缩尾或置零。
+
+\paragraph{核对。} 第 1 季度 \var{oancfq} 与 \var{oancfy} 100\% 相等；抽查 2015--2016 财年，四个季度 \var{oancfq} 之和与第 4 季度 \var{oancfy} 100\% 相等（14{,}612 个公司-财年）。
+同时确认利润表项目确为单季值：第 1 季度 \var{saleq} = \var{saley} 的比例为 100\%，四季 \var{saleq} 之和等于全年 \var{saley} 的比例为 99.5\%。
+\var{saley}、\var{cogsy}、\var{niy} 只用于这一核对，构建特征时用单季字段。
+
+\begin{lstlisting}[style=py]
+grp = ["gvkey", "fyr", "fyearq"]
+df = df.sort(grp + ["fqtr"])
+prev_q = pl.col("fqtr").shift(1).over(grp)
+prev = pl.col("oancfy").shift(1).over(grp)
+df = df.with_columns(
+    pl.when(pl.col("fqtr") == 1).then(pl.col("oancfy"))
+    .when(prev_q == pl.col("fqtr") - 1).then(pl.col("oancfy") - prev)
+    .otherwise(None).alias("oancfq"))
+\end{lstlisting}
+
+单季化必须在去重之前做：改过财年的公司在新旧两套 \var{fyr} 下各有一条季度序列，先去重会把其中一套序列打断。
+
+\subsection{季度表去重}
+原始季度表中有 1{,}328 个 (\var{gvkey}, \var{datadate}) 各有两条记录。核查发现基本都是公司\textbf{变更了财年结束月}（\var{fyr}）：
+同一个日历季度在旧财年口径和新财年口径下各记了一次，资产负债表数字相同，但 \var{fyearq}、\var{fqtr} 不同，
+其中一条（多为旧口径）常常缺 \var{fqtr} 和利润表项目。按以下优先级保留一条：
+\begin{enumerate}
+  \item \var{fqtr} 非缺失；
+  \item 非缺失的数值字段更多；
+  \item \var{fyearq} 更大（新口径的财年编号通常更新）。
+\end{enumerate}
+早期版本的第 3 条用“\var{fyr} 与该公司最近一期报告相同”，要用到样本末尾的信息，有轻微前视，已改为只看记录本身。
+去重后为 1{,}876{,}141 行。年度表没有重复。
+
+\subsection{删除基金类证券}
+\label{sec:dropfund}
+两张表都删除 \var{comp_company} 中 SIC 为 6722（开放式基金、ETF）和 6726（封闭式基金、单位信托等其他投资工具）的 \var{gvkey}。
+这类证券在 Compustat 中有公司档案，但不披露工业格式财报：它们的季度记录中 99.8\% 的总资产、收入、净利润同时为空。
+下载的原表（1961--2025）中这些记录占 11.8\%（2000 年以后占比更高，约 20\%），是原表缺失率偏高的主要原因之一，也使 \var{rdq} 的缺失率看起来逐年上升（ETF 数量在增长）。
+它们在 CRSP 中不是普通股，本来就不会进入股票池。
+
+季度表删除 220{,}881 行，剩 1{,}655{,}260 行；年度表删除 56{,}866 行，剩 464{,}878 行。
+行业代码按时点判断：年度表用当年的历史 SIC（\var{sich}）；季度表用不晚于该季度的最近一期年报的 \var{sich}；\var{sich} 缺失时（主要是 1980 年代以前）回退到 \var{comp_company} 中的当前 SIC。
+这样一家公司在曾是基金的年份被删除，转为经营性公司之后的记录则保留。
+
+\subsection{没有做的处理}
+清洗只保证数据结构正确，\textbf{不}做以下处理，留给特征构建阶段按研究设计决定：
+不缩尾、不剔除异常值、不填补缺失、不筛选行业（如金融业，见第 \ref{sec:finance} 节）、不限定注册国（\var{fic}，约 89\% 的季度记录为 \var{'USA'}）。
+与 CRSP 合并后，股票池由 CRSP 主表决定（美国普通股），外国公司自然被排除。
+
+\paragraph{币种与外国公司。} 下载时只保留以美元报告的财报（\var{curcd}/\var{curcdq} $=$ \var{'USD'}，早期币种缺失的美国公司也保留）。具体影响：
+\begin{itemize}
+  \item \textbf{在美国上市的外国公司}（ADR 和外国注册公司，如台积电、ASML、联合利华、浦项钢铁、阿里巴巴）\textbf{本来就不在样本内}。
+        它们在 CRSP 中 \var{usincflg} $=$ \var{'N'}，被 CRSP 主表的股票池条件排除，与 Fama \& French (1993, 2015) 只用 share code 10/11 的口径一致
+        （share code 12 即外国注册公司）。它们的财报也不在 Compustat North America，而在 Compustat Global（\var{comp.g_funda}）。
+  \item Compustat North America 只有美元和加元两种币种。加元报表绝大多数属于加拿大公司，同样不在股票池内。
+  \item 真正被币种过滤排除的，只有 76 家\textbf{美国注册、以加元报告}的公司（多为在加拿大运营的企业），2{,}100 条季报，
+        在股票池内只对应 532 个股票-月（0.015\%），影响可以忽略。
+  \item 文献通常不按币种过滤，也不做汇率换算。对于这类公司，会出现加元账面值除以美元市值，B/M 约放大 1.3 倍。本数据直接排除，避免了这一误差。
+        如需保留，Compustat 自带期末美元折算因子 \var{curuscnq}/\var{curuscn}（期末汇率，可直接乘到资产负债表项目上），不需要外部汇率；
+        纯比率（分子分母同币种，如 ROE、资产增长率）则无需换算。
+\end{itemize}
+
+%----------------------------------------------------------------------
+\section{变量字典}
+\label{sec:compdict}
+
+金额单位均为百万美元，股数为百万股，价格为美元。字段名季度表带 \var{q} 后缀，年度表不带，含义相同的放在同一行。
+
+表中给出三种缺失率：“表内”是清洗后文件全部记录中的缺失比例；“池内”只统计与 CRSP 股票池链接上、且 \var{datadate} 在链接有效期内的季度记录
+（1958--2025 共 1{,}082{,}469 行），“2000+”是池内记录中 2000 年以后的部分（524{,}622 行）。
+\textbf{构建特征时实际面对的是“池内”缺失率}；“表内”与“池内”的差距来自外国公司和公司在 CRSP 上市前的期间，合并时会被自然排除。
+“池内”与“池内 2000+”的差距来自 Compustat 早期季报：1975 年以前季度资产负债表大量缺失（见第 \ref{sec:link} 节），1980 年代以前的特征应以年报为主。
+2000 年以后池内三项核心字段（总资产、收入、净利润）同时缺失的只有 1.2\%。
+
+池内缺失仍然较高的几个字段属于\textbf{行业性的不披露}，不是数据错误：
+\begin{itemize}
+  \item \var{act}/\var{lct}：银行、保险的资产负债表不区分流动与非流动。2000 年以后 SIC 6000--6499 缺失约 91\%，非金融业约 9\%。
+        依赖这两项的特征（如资产负债表法应计）在金融业无法计算；可以改用现金流法，或者剔除金融业（见第 \ref{sec:finance} 节）。
+  \item \var{txditc}：没有递延税款的公司直接留空（2000 年以后非金融业约 11\%，SIC 6000--6499 约 69\%）。计算账面权益时按 0 处理，这是 Davis, Fama \& French (2000) 的做法。
+  \item \var{xrd}：没有研发或研发不重要的公司不单独披露。文献中通常按 0 处理，并另设一个“是否披露”的虚拟变量；直接当作缺失会丢掉一半样本。
+  \item \var{xsga}、\var{ppegt}、\var{xint}：部分行业的利润表或附注格式不同；很多公司只报固定资产净值 \var{ppent}。
+\end{itemize}
+
+\begin{longtable}{>{\raggedright\arraybackslash}p{1.9cm} >{\raggedright\arraybackslash}p{0.8cm} >{\raggedright\arraybackslash}p{0.8cm} >{\raggedright\arraybackslash}p{1.1cm} >{\raggedright\arraybackslash}p{1.6cm} >{\raggedright\arraybackslash}p{0.8cm} >{\raggedright\arraybackslash}p{4.9cm}}
+\caption{Compustat 变量字典（缺失率单位：\%）}\label{tab:compdict}\\
+\toprule
+季度表 & 表内 & 池内 & 2000+ & 年度表 & 表内 & 含义与说明 \\
+\midrule
+\endfirsthead
+\toprule
+季度表 & 表内 & 池内 & 2000+ & 年度表 & 表内 & 含义与说明 \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+\multicolumn{7}{l}{\textbf{标识与日期}}\\
+\var{gvkey} & 0 & 0 & 0 & \var{gvkey} & 0 & Compustat 公司代码（字符串，6 位，保留前导 0） \\
+\var{datadate} & 0 & 0 & 0 & \var{datadate} & 0 & 财报期末日。\textbf{不是公布日}，不能直接当作信息可得日 \\
+\var{fyearq} & 0 & 0 & 0 & \var{fyear} & 0.1 & 财年 \\
+\var{fqtr} & 0 & 0 & 0 & -- & & 财季（1--4） \\
+\var{fyr} & 0 & 0 & 0 & \var{fyr} & 0.1 & 财年结束月（1--12）；12 月最常见 \\
+\var{datacqtr}, \var{datafqtr} & 0.1 & 0.1 & 0.1 & -- & & 日历季度、财务季度标签（如 2015Q3） \\
+\var{rdq} & 26.5 & 15.0 & 1.6 & -- & & 季报实际公告日。回测引擎用它推迟晚报的可得日，见第 \ref{sec:timing} 节 \\
+-- & & & & \var{pdate}, \var{fdate} & 84, 69 & 年报的初步/最终数据日期，缺失太多，不使用 \\
+\var{cusip}, \var{tic}, \var{conm} & 0 & 0 & 0 & 同 & 0 & CUSIP（9 位，当前值）、股票代码（当前值）、公司名 \\
+\var{curcdq} & 0 & 0 & 0 & \var{curcd} & 0.1 & 币种，全部为 USD \\
+\var{fic} & 0 & 0 & 0 & \var{fic} & 0 & 注册国代码 \\
+-- & & & & \var{sich} & 36 & 当年的历史 SIC 行业代码（1980 年代以前大多缺失） \\
+\multicolumn{7}{l}{\textbf{资产负债表（时点值）}}\\
+\var{atq} & 15.5 & 9.8 & 1.8 & \var{at} & 6.1 & 总资产 \\
+\var{ltq} & 16.0 & 10.2 & 1.8 & \var{lt} & 6.8 & 总负债 \\
+\var{ceqq} & 14.1 & 8.0 & 2.1 & \var{ceq} & 8.2 & 普通股权益（已扣除优先股） \\
+\var{seqq} & 13.7 & 7.5 & 1.8 & \var{seq} & 8.7 & 股东权益合计（含优先股） \\
+\var{pstkq} & 14.2 & 7.9 & 2.2 & \var{pstk} & 7.0 & 优先股（面值） \\
+\var{pstkrq} & 19.0 & 13.7 & 2.0 & \var{pstkrv} & 6.8 & 优先股（赎回价值），计算账面权益时优先使用 \\
+-- & & & & \var{pstkl} & 6.3 & 优先股（清算价值） \\
+\var{mibq} & 19.8 & 14.8 & 5.0 & \var{mib} & 9.5 & 少数股东权益 \\
+\var{txditcq} & 27.1 & 23.9 & 19.8 & \var{txditc} & 14.8 & 递延税款及投资税收抵免；缺失按 0 \\
+\var{txdbq} & 76.7 & 76.5 & 55.0 & \var{txdb} & 12.2 & 资产负债表递延税款 \\
+-- & & & & \var{tstk} & 18.5 & 库存股 \\
+\var{cheq} & 16.4 & 10.6 & 1.9 & \var{che} & 7.0 & 现金及短期投资 \\
+\var{rectq} & 18.8 & 13.1 & 3.7 & -- & & 应收账款 \\
+\var{invtq} & 18.6 & 13.0 & 4.3 & \var{invt} & 8.8 & 存货 \\
+\var{actq} & 30.2 & 26.7 & 22.3 & \var{act} & 20.7 & 流动资产（金融业不披露） \\
+\var{lctq} & 29.7 & 26.2 & 22.2 & \var{lct} & 19.4 & 流动负债（金融业不披露） \\
+\var{txpq} & 29.3 & 25.8 & 20.1 & \var{txp} & 18.1 & 应交所得税 \\
+\var{dlcq} & 19.3 & 14.0 & 8.5 & \var{dlc} & 7.3 & 一年内到期的债务 \\
+\var{dlttq} & 14.7 & 8.5 & 2.6 & \var{dltt} & 6.2 & 长期债务 \\
+\var{ppegtq} & 44.6 & 42.7 & 45.6 & \var{ppegt} & 15.7 & 固定资产原值 \\
+\var{ppentq} & 17.7 & 12.4 & 5.7 & \var{ppent} & 8.0 & 固定资产净值 \\
+\multicolumn{7}{l}{\textbf{利润表（期间值；季度表为单季值）}}\\
+\var{saleq} & 6.5 & 3.4 & 1.6 & \var{sale} & 6.2 & 销售收入（净额） \\
+\var{revtq} & 13.0 & 11.1 & 11.4 & \var{revt} & 6.2 & 总收入 \\
+\var{cogsq} & 12.0 & 9.1 & 2.0 & \var{cogs} & 6.9 & 销货成本 \\
+\var{xsgaq} & 30.5 & 26.0 & 18.5 & \var{xsga} & 23.8 & 销售、一般及管理费用 \\
+\var{xrdq} & 71.1 & 68.9 & 54.6 & \var{xrd} & 57.6 & 研发支出。缺失多表示公司未单独披露，文献中常按 0 处理 \\
+\var{oibdpq} & 22.5 & 19.7 & 10.0 & \var{oibdp} & 8.7 & 折旧摊销前营业利润 \\
+-- & & & & \var{oiadp} & 6.9 & 折旧摊销后营业利润 \\
+\var{dpq} & 23.3 & 20.8 & 11.4 & \var{dp} & 9.9 & 折旧与摊销 \\
+\var{xintq} & 27.8 & 26.6 & 23.9 & \var{xint} & 16.9 & 利息费用 \\
+\var{ibq} & 6.2 & 3.1 & 1.5 & \var{ib} & 6.0 & 非经常项目前利润，计算 ROE、应计等通常用这一项 \\
+\var{niq} & 6.5 & 3.4 & 1.5 & \var{ni} & 6.7 & 净利润 \\
+\multicolumn{7}{l}{\textbf{现金流量表与分红}}\\
+\var{oancfq} & 40.5 & 34.5 & 8.2 & \var{oancf} & 38.0 & 经营活动现金流。季度值由 \var{oancfy} 差分得到（派生，见第 \ref{sec:ytd} 节）；1988 年以前公司不编制现金流量表，故早期大量缺失 \\
+\var{capxq} & 34.6 & 28.1 & 9.1 & \var{capx} & 13.1 & 资本支出。季度值由 \var{capxy} 差分得到（派生），约 2\% 为负 \\
+\var{dvq} & 34.3 & 27.8 & 9.4 & \var{dvc}, \var{dvp} & 6.6, 6.1 & 分红。季度值由 \var{dvy} 差分得到（派生）；年度分普通股、优先股 \\
+\var{oancfy}, \var{capxy}, \var{dvy} & 31--37 & 26--33 & 6--7 & -- & & 上述三项的财年累计值（原始） \\
+\var{saley}, \var{cogsy}, \var{niy} & 31--34 & 29--32 & 2--3 & -- & & 销售、销货成本、净利润的财年累计值，只用于核对 \\
+\multicolumn{7}{l}{\textbf{股本与价格}}\\
+\var{cshoq} & 14.0 & 6.6 & 2.5 & \var{csho} & 6.3 & 流通股数（百万股） \\
+\var{prccq} & 15.7 & 0.6 & 0.2 & \var{prcc_f} & 21.6 & 期末收盘价（美元） \\
+\var{dvpsxq} & 6.9 & 0.2 & 0.2 & -- & & 每股分红（除权日口径） \\
+\var{ajexq} & 0 & 0 & 0 & \var{ajex} & 0 & 累计调整因子（拆股），跨期比较每股数据时使用 \\
+\end{longtable}
+缺失率由 \var{IPCA/tools/dict_missing.py} 计算。
+
+\paragraph{\texttt{comp\_company.parquet}。} 每个 \var{gvkey} 一行：\var{conm}（公司名）、\var{sic}、\var{naics}（行业代码，字符串）、\var{fyrc}（当前财年结束月）、
+\var{fic}（注册国）、\var{ipodate}（上市日，缺失较多）、\var{state}（所在州）、\var{costat}（A = 存续，I = 已不存续）。
+行业分类优先用 CRSP 的 \var{siccd}（历史值，在 \var{crsp_secinfo} 中），Compustat 的 \var{sic} 是当前值。
+
+%----------------------------------------------------------------------
+\section{特征构建指南}
+\label{sec:featguide}
+
+本数据交付到清洗后的原始表为止，不包含特征面板。本节说明用这些表构建特征时的标准做法，重点是避免前视偏差。
+
+\subsection{信息可得时点}
+\label{sec:timing}
+
+\var{datadate} 是财报期末，财报要在此后 1--3 个月才公布，因此\textbf{不能在 \var{datadate} 当天使用该期数据}。
+本数据以 Gu, Kelly \& Xiu (2020) 的固定滞后为基础，并用实际公告日 \var{rdq} 处理晚报，给每份财报一个可得日 \var{avail}：
+\begin{itemize}
+  \item 年度财报：$\text{avail}=\max\{\,\text{datadate}+6\text{ 个月所在月的月末},\ \text{rdq}+1\text{ 天所在月的月末}\,\}$；
+  \item 季度财报：$\text{avail}=\max\{\,\text{datadate}+4\text{ 个月所在月的月末},\ \text{rdq}+1\text{ 天所在月的月末}\,\}$。
+\end{itemize}
+\var{rdq} 缺失时只用固定滞后。年报的 \var{rdq} 取同一 (\var{gvkey}, \var{datadate}) 的第 4 季度季报记录。\var{rdq} 早于 \var{datadate} 的 644 条记录视为录入错误，忽略。
+在日期 $t$ 构建特征时，只能使用 $\text{avail}\le t$ 的财报中最新的一份。
+
+\paragraph{为什么取两者中较晚的一个。} 绝大多数财报在固定滞后之前就已公布，此时可得日与 GKX 完全相同。
+但仍有约 1.8\% 的季报、2.3\% 的年报晚于固定滞后才公布，这些多是财务困境、审计难产或重述的公司，正是收益最极端的一批。
+只用固定滞后会在这些公司上用到尚未公布的信息。取较晚者只会推迟、不会提前，所以既修正了前视，又保持了与文献口径的可比性。
+\var{rdq} 要加 1 天，是因为公告常在收盘后发布，当天无法据此交易。\var{rdq} 的池内缺失率在 2000 年以后只有 1.6\%，1970--1990 年代较高（见变量字典）。
+
+需要严格复现 GKX 时，回测引擎 \var{ctx.fundamentals(..., rdq_delay=False)} 可关闭这一调整。
+
+\paragraph{过期数据。} 公司停止报告后，as-of 合并会一直沿用最后一份财报。建议设一个上限：年度数据在可得之后 12 个月内有效，
+季度数据在可得之后 6 个月内有效，超出则置为缺失（回测引擎的默认值）。
+
+\subsection{与 CRSP 合并}
+
+合并分两步：先用链接表把财报从 \var{gvkey} 映射到 \var{permno}，再按日期做 as-of 合并。\textbf{不要}把财报直接按 \var{permno} 拼到日频表上，
+那样会把一份财报复制到几十到几百个交易日，表会膨胀两个数量级。正确的做法是在需要的频率（通常是月末）上做 as-of 合并：
+
+\begin{lstlisting}[style=py]
+import polars as pl
+
+link = pl.read_parquet("IPCA/link.parquet", columns=["gvkey", "permno", "linkdt", "linkenddt"])
+fa = pl.read_parquet("IPCA/clean/comp_funda.parquet")
+rdq = (pl.read_parquet("IPCA/clean/comp_fundq.parquet", columns=["gvkey", "datadate", "rdq"])
+         .filter(pl.col("rdq") >= pl.col("datadate")))      # 年报的 rdq 取第 4 季度记录
+
+# 可得日：max(财年末 + 6 个月的月末, rdq 次日的月末)；季度表用 "4mo"
+fa = (fa.join(rdq, on=["gvkey", "datadate"], how="left")
+        .with_columns(pl.max_horizontal(
+            pl.col("datadate").dt.offset_by("6mo").dt.month_end(),
+            (pl.col("rdq") + pl.duration(days=1)).dt.month_end(),
+        ).cast(pl.Datetime("ns")).alias("avail")))
+
+# 映射到 permno，只保留链接有效期内的财报
+fa = (fa.join(link, on="gvkey", how="inner")
+        .filter(pl.col("datadate").is_between(pl.col("linkdt"), pl.col("linkenddt")))
+        .sort("avail"))
+
+# CRSP 月末市值（千美元，除以 1000 换成百万美元，与 Compustat 一致）。
+# 只取月末最后一个交易日仍在交易的股票：月中退市或月末停牌的股票当月末无法建仓
+crsp = (pl.scan_parquet("Data/crsp_clean_daily.parquet")
+          .select("permno", "date", "mktcap", "permco_mktcap")
+          .with_columns(pl.col("date").dt.month_end().alias("month"))
+          .filter(pl.col("date") == pl.col("date").max().over("month"))
+          .select("permno", "month",
+                  (pl.col("mktcap") / 1000).alias("me"),
+                  (pl.col("permco_mktcap") / 1000).alias("me_firm"))
+          .collect().sort("month"))
+
+# as-of 合并：每个 (permno, 月末) 取 avail <= 月末 的最新一份年报
+panel = crsp.join_asof(fa, left_on="month", right_on="avail", by="permno", strategy="backward")
+# 过期数据置空：可得之后超过 12 个月
+stale = pl.col("month") > pl.col("avail").dt.offset_by("12mo").dt.month_end()
+\end{lstlisting}
+回测引擎 \var{Backtest/engine.py} 的 \var{Context.fundamentals()} 按同样的规则实现，并另外处理了一个细节：
+推迟后，旧报表的可得日可能晚于新报表，此时删掉旧报表，避免 as-of 合并从新报表倒退回旧报表。
+
+\subsection{账面市值比 B/M}
+
+账面权益按 Davis, Fama \& French (2000) 的定义，这也是 Fama-French 因子 HML 使用的口径：
+\begin{align}
+\text{BE} &= \text{SE}+\text{txditc}-\text{PS},\\
+\text{SE} &= \text{seq}\text{，缺失时依次用 } \text{ceq}+\text{pstk}\text{、} \text{at}-\text{lt},\\
+\text{PS} &= \text{pstkrv}\text{，缺失时依次用 } \text{pstkl}\text{、}\text{pstk}\text{、}0 .
+\end{align}
+\var{txditc} 缺失时按 0 处理。$\text{BE}\le 0$ 的公司 B/M 无意义，置为缺失。$\text{B/M}=\text{BE}/\text{ME}$，ME 为 CRSP 的\textbf{公司级}市值（百万美元）。
+
+\begin{lstlisting}[style=py]
+ps = pl.coalesce("pstkrv", "pstkl", "pstk", pl.lit(0.0))
+se = pl.coalesce("seq", pl.col("ceq") + pl.col("pstk").fill_null(0.0), pl.col("at") - pl.col("lt"))
+fa = fa.with_columns((se + pl.col("txditc").fill_null(0.0) - ps).alias("be"))
+fa = fa.with_columns(pl.when(pl.col("be") > 0).then(pl.col("be")).alias("be"))
+# 合并后（见上一节）。BE 是公司合并报表口径，ME 也用公司级总市值
+me = pl.coalesce("me_firm", "me")
+panel = panel.with_columns(pl.when(~stale).then(pl.col("be") / me).alias("bm"))
+\end{lstlisting}
+注意 SE 的第二个替补 $\text{ceq}+\text{pstk}$ 中，\var{pstk} 缺失要按 0 处理；否则 \var{seq}、\var{pstk} 同时缺失而 \var{ceq} 非缺失时，
+会错误地跳到含少数股东权益的 $\text{at}-\text{lt}$（早期版本的手册代码有这个错误）。
+
+用上面两段代码抽查 2015 年：86.2\% 的股票-月有 B/M，中位数 0.50，1\% 和 99\% 分位为 0.025 和 5.97，量级与文献一致；
+其中 1{,}112 个股票-月（2.5\%）的公司级市值大于证券市值，即属于多类股公司。
+
+\paragraph{ME 用哪个时点。} 有三种常见选择，按研究设计决定：
+(1) 当月末的 CRSP 市值（上例；Asness \& Frazzini 2013 的“及时”版本，价格信息最新）；
+(2) 财年末的市值，可用 $\text{csho}\times\text{prcc\_f}$ 直接从年度表算出（Green, Hand \& Zhang 2017 的做法）；
+(3) 财年所在日历年 12 月末的 CRSP 市值（Fama \& French 1993 的做法）。
+季度版本用 $\text{seqq}+\text{txditcq}-\text{pstkq}$，SE 的替补规则同上。
+有多类股票的公司（如 Alphabet 的 GOOGL/GOOG），单个 \var{permno} 的市值会低估公司市值、高估 B/M。CRSP 主表的 \var{permco_mktcap}
+是同一 \var{permco} 下所有池内普通股的市值之和，与 Compustat 合并报表口径一致，上例中的 \var{me_firm} 即由它而来（Fama-French 与 JKP 的做法）。
+
+\subsection{其他常用特征}
+
+\begin{table}[htbp]
+\centering
+\caption{常用基本面特征的计算方法（下标 $-1$ 表示上一期）}
+\label{tab:feat}
+\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{2.6cm} >{\raggedright\arraybackslash}p{5.8cm} X}
+\toprule
+特征 & 公式 & 说明与出处 \\
+\midrule
+规模 & $\log(\text{ME})$ & CRSP 市值；Banz (1981) \\
+投资 & $\text{at}/\text{at}_{-1}-1$ & 年度资产增长率；Fama \& French (2015) 的 CMA \\
+毛利率 & $(\text{sale}-\text{cogs})/\text{at}$ & Novy-Marx (2013)；季度版 $(\text{saleq}-\text{cogsq})/\text{atq}$ \\
+ROE & $\text{ibq}/\text{ceqq}_{-1}$ & 季度；Hou, Xue \& Zhang (2015) \\
+ROA & $\text{ibq}/\text{atq}_{-1}$ & 季度；Hou, Xue \& Zhang (2015) \\
+E/P & $\text{ib}/\text{ME}$ & 年度；Basu (1977) \\
+应计（资产负债表法） & $\big[(\Delta\text{act}-\Delta\text{che})-(\Delta\text{lct}-\Delta\text{dlc}$\newline$\quad-\Delta\text{txp})-\text{dp}\big]\,/\,\overline{\text{at}}$，$\overline{\text{at}}=(\text{at}+\text{at}_{-1})/2$ & 年度；Sloan (1996) \\
+应计（现金流法） & $(\text{ib}-\text{oancf})/\text{at}_{-1}$ & 年度；Hribar \& Collins (2002)。季度版用 \var{ibq}、\var{oancfq}、$\text{atq}_{-1}$ \\
+研发强度 & $\text{xrd}/\text{ME}$ & 年度；Chan, Lakonishok \& Sougiannis (2001)，\var{xrd} 缺失按 0 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+价格类特征（动量、反转、波动率、换手率、Amihud 非流动性等）直接用 CRSP 主表计算，收益一律用 \var{tot_ret}，见第 \ref{sec:backtest} 节。
+
+\paragraph{上一期的值。} 计算 $\text{at}_{-1}$、$\Delta\text{act}$ 等需要在同一 \var{gvkey} 内按 \var{datadate} 排序后取上一行，
+但必须检查上一行确实是上一期（年度相隔约 12 个月，季度相隔约 3 个月），否则改财年或缺报时会拿到错误的期：
+\begin{lstlisting}[style=py]
+fq = fq.sort("gvkey", "datadate").with_columns(
+    pl.col("ceqq").shift(1).over("gvkey").alias("ceqq_l1"),
+    pl.col("datadate").shift(1).over("gvkey").alias("dd_l1"))
+gap = (pl.col("datadate") - pl.col("dd_l1")).dt.total_days()
+fq = fq.with_columns(
+    pl.when(gap.is_between(80, 100) & (pl.col("ceqq_l1") > 0))     # 年度表用 335--395 天
+      .then(pl.col("ibq") / pl.col("ceqq_l1")).alias("roe"))
+\end{lstlisting}
+
+\subsection{是否剔除金融业}
+\label{sec:finance}
+
+本数据保留了金融业，是否剔除由研究设计决定。
+
+\paragraph{惯例的出处。} 剔除金融业始于 Fama \& French (1992)。他们的理由是：金融公司天然高杠杆，而高杠杆对非金融公司通常意味着财务困境，
+对金融公司则不是，因此账面市值比、杠杆率等特征在两类公司之间含义不同。此后以会计变量为核心的研究大多沿用这一做法，
+例如 Novy-Marx (2013) 的毛利率和 Hou, Xue \& Zhang (2015) 的 q 因子。通常按 SIC 6000--6999 界定金融业。
+
+\paragraph{反例。} 并非所有研究都剔除金融业。Gu, Kelly \& Xiu (2020) 保留了金融公司（见表 \ref{tab:gkx}）；
+用于业绩归因的 Fama-French 因子也是用包含金融业的股票池构建的。机器学习和 IPCA 一类方法让模型自己学习特征与收益的关系，
+通常倾向于保留全部股票，以免样本选择影响结论。
+
+\paragraph{在本数据中的影响。} 股票池内的季度记录（1961--2025）中，SIC 6000--6499（银行、保险、券商）占 14.5\%，6500--6999（房地产、控股公司等）占 5.3\%；2000 年以后分别为 16.0\% 和 6.3\%。
+银行、保险公司缺失率高的字段主要是 \var{act}/\var{lct}（约 90\%）和 \var{txditc}（约 70\%）。因此有三种做法：
+\begin{enumerate}
+  \item 剔除 SIC 6000--6999：与 Fama \& French (1992)、HXZ 等文献可比，所有会计特征都能计算，但损失约五分之一的样本；
+  \item 保留，只选不依赖 \var{act}/\var{lct} 的特征（应计改用现金流法）：与 GKX 可比；
+  \item 保留，缺失的特征按横截面中位数填补：GKX 的处理（KPS 则是删除有任一特征缺失的股票-月）。
+\end{enumerate}
+行业代码应使用 CRSP 的历史 \var{siccd}（在 \var{crsp_secinfo} 中），而不是 Compustat 的当前 \var{sic}，否则会用未来的行业归属筛选历史样本。
+无论选哪种做法，都建议用另一种做法做一次稳健性检验。
+
+\subsection{检查清单}
+
+\begin{itemize}
+  \item \textbf{可得日：}特征只用 $\text{avail}\le t$ 的财报，$\text{avail}$ 取固定滞后与 \var{rdq} 次日中较晚的一个；不要用 \var{datadate} 直接对齐。
+  \item \textbf{单位：}Compustat 百万美元，CRSP \var{mktcap}、\var{permco_mktcap} 千美元，\var{mvel1} 百万美元。
+  \item \textbf{公司级市值：}与账面数据相除时用 \var{permco_mktcap}，不用单个证券的 \var{mktcap}。
+  \item \textbf{季度现金流：}用 \var{oancfq}、\var{capxq}、\var{dvq}，不要直接用 \var{oancfy}、\var{capxy}、\var{dvy}。
+  \item \textbf{负的分母：}账面权益、资产为非正数时，比率置为缺失。
+  \item \textbf{链接区间：}只用 \var{datadate} 在 [\var{linkdt}, \var{linkenddt}] 内的财报。
+  \item \textbf{早期样本：}1980 年代以前季度资产负债表大量缺失，这段时期的特征以年报为主；1988 年以前没有现金流量表。
+  \item \textbf{月末可交易：}月中退市或月末停牌的股票（日频表中当月最后一个交易日没有记录）不应在该月末建仓。
+  \item \textbf{滚动窗口：}股票可能中途离开股票池，相邻两行不一定是相邻月份。按行滚动的窗口（如动量）要检查日历月是否连续。
+  \item \textbf{缩尾与标准化：}本数据未做。常见做法是每月横截面缩尾（1\%/99\%）或转为横截面排序；Kelly, Pruitt \& Su (2019) 把每个特征按月横截面排序后映射到 $[-0.5, 0.5]$，并删除有任一特征缺失的股票-月；GKX 同样做排序映射，但把缺失值设为横截面中位数。
+  \item \textbf{回填偏差：}Compustat 会给新加入的公司回填历史数据。GKX 和 Freyberger, Neuhierl \& Weber (2020) 要求公司至少有 2 年 Compustat 记录才进入样本，可视需要采用。
+  \item \textbf{样本末端：}2025 年第 4 季度的财报在下载时尚未全部公布，2025 年下半年的基本面特征覆盖率会偏低。
+\end{itemize}
+
+%======================================================================
+\section*{参考文献}
+\addcontentsline{toc}{section}{参考文献}
+\begin{itemize}[leftmargin=1.5em,label={}]
+  \item Asness, C., \& Frazzini, A. (2013). The devil in HML's details. \emph{Journal of Portfolio Management}, 39(4), 49--68.
+  \item Banz, R. W. (1981). The relationship between return and market value of common stocks. \emph{Journal of Financial Economics}, 9(1), 3--18.
+  \item Basu, S. (1977). Investment performance of common stocks in relation to their price-earnings ratios. \emph{Journal of Finance}, 32(3), 663--682.
+  \item Chan, L. K. C., Lakonishok, J., \& Sougiannis, T. (2001). The stock market valuation of research and development expenditures. \emph{Journal of Finance}, 56(6), 2431--2456.
+  \item Davis, J. L., Fama, E. F., \& French, K. R. (2000). Characteristics, covariances, and average returns: 1929 to 1997. \emph{Journal of Finance}, 55(1), 389--406.
+  \item Fama, E. F., \& French, K. R. (1992). The cross-section of expected stock returns. \emph{Journal of Finance}, 47(2), 427--465.
+  \item Fama, E. F., \& French, K. R. (1993). Common risk factors in the returns on stocks and bonds. \emph{Journal of Financial Economics}, 33(1), 3--56.
+  \item Fama, E. F., \& French, K. R. (2015). A five-factor asset pricing model. \emph{Journal of Financial Economics}, 116(1), 1--22.
+  \item Freyberger, J., Neuhierl, A., \& Weber, M. (2020). Dissecting characteristics nonparametrically. \emph{Review of Financial Studies}, 33(5), 2326--2377.
+  \item Gao, X., \& Ritter, J. R. (2010). The marketing of seasoned equity offerings. \emph{Journal of Financial Economics}, 97(1), 33--52.
+  \item Green, J., Hand, J. R. M., \& Zhang, X. F. (2017). The characteristics that provide independent information about average U.S. monthly stock returns. \emph{Review of Financial Studies}, 30(12), 4389--4436.
+  \item Gu, S., Kelly, B., \& Xiu, D. (2020). Empirical asset pricing via machine learning. \emph{Review of Financial Studies}, 33(5), 2223--2273.
+  \item Hou, K., Xue, C., \& Zhang, L. (2015). Digesting anomalies: An investment approach. \emph{Review of Financial Studies}, 28(3), 650--705.
+  \item Hribar, P., \& Collins, D. W. (2002). Errors in estimating accruals: Implications for empirical research. \emph{Journal of Accounting Research}, 40(1), 105--134.
+  \item Jensen, T. I., Kelly, B., \& Pedersen, L. H. (2023). Is there a replication crisis in finance? \emph{Journal of Finance}, 78(5), 2465--2518. 代码：\url{https://github.com/bkelly-lab/jkp-data}
+  \item Kelly, B., Pruitt, S., \& Su, Y. (2019). Characteristics are covariances: A unified model of risk and return. \emph{Journal of Financial Economics}, 134(3), 501--524.
+  \item Novy-Marx, R. (2013). The other side of value: The gross profitability premium. \emph{Journal of Financial Economics}, 108(1), 1--28.
+  \item Scheuch, C., Voigt, S., \& Weiss, P. (2023). \emph{Tidy Finance with R}. Chapman \& Hall/CRC. 在线版：\url{https://www.tidy-finance.org}
+  \item Shumway, T. (1997). The delisting bias in CRSP data. \emph{Journal of Finance}, 52(1), 327--340.
+  \item Shumway, T., \& Warther, V. A. (1999). The delisting bias in CRSP's Nasdaq data and its implications for the size effect. \emph{Journal of Finance}, 54(6), 2361--2379.
+  \item Sloan, R. G. (1996). Do stock prices fully reflect information in accruals and cash flows about future earnings? \emph{The Accounting Review}, 71(3), 289--315.
+  \item WRDS. Changes to CRSP Data. \url{https://wrds-www.wharton.upenn.edu/pages/data-announcements/changes-to-crsp-data/}
+\end{itemize}
+
+%======================================================================
+\clearpage
+\appendix
+\section{完整代码}
+
+\subsection{DataExtraction.py}
+\IfFileExists{DataExtraction.py}{%
+  \lstinputlisting[style=py]{DataExtraction.py}%
+}{%
+  \noindent\fbox{\parbox{0.95\textwidth}{未找到 \var{DataExtraction.py}。请把该文件上传到 Overleaf 项目根目录后重新编译。}}%
+}
+
+\subsection{MergeDaily.py}
+\IfFileExists{MergeDaily.py}{%
+  \lstinputlisting[style=py]{MergeDaily.py}%
+}{%
+  \noindent\fbox{\parbox{0.95\textwidth}{未找到 \var{MergeDaily.py}。请把该文件上传到 Overleaf 项目根目录后重新编译。}}%
+}
+
+\subsection{02\_build\_link.py}
+\IfFileExists{02_build_link.py}{%
+  \lstinputlisting[style=py]{02_build_link.py}%
+}{%
+  \noindent\fbox{\parbox{0.95\textwidth}{未找到 \var{02_build_link.py}。请把该文件上传到 Overleaf 项目根目录后重新编译。}}%
+}
+
+\subsection{03\_clean\_compustat.py}
+\IfFileExists{03_clean_compustat.py}{%
+  \lstinputlisting[style=py]{03_clean_compustat.py}%
+}{%
+  \noindent\fbox{\parbox{0.95\textwidth}{未找到 \var{03_clean_compustat.py}。请把该文件上传到 Overleaf 项目根目录后重新编译。}}%
+}
+
+%----------------------------------------------------------------------
+\section{BUG 修复日志}
+\label{sec:bugfix}
+
+2026-11-25 对数据管道和回测引擎做了一次全面审查，确认了下列问题并全部修复（2026-11-25 至 11-26）。
+每一条给出问题、影响和修复方式。凡是在此之前用本数据或回测引擎得到的结果，都应在修复后的数据上重新计算。
+级别：P0 = 会实质性改变实证结论；P1 = 重要的逻辑漏洞；P2 = 口径、文档与工程问题。
+
+\subsection*{P0：数据与链接}
+
+\paragraph{\#1 链接表按 \texttt{linktype} 去重，截掉改过 ticker 的公司的早期历史。}
+\emph{问题：}旧版 \var{02_build_link.py} 先按 (\var{gvkey}, \var{permno}, \var{linktype}) 分组求首末日期，再按 (\var{gvkey}, \var{permno}) 去重并保留 \var{LC}。
+Compustat 的 ticker 是当前值，公司改 ticker 之前的期间都被标为 \var{LU}，于是整段被丢掉。
+\emph{影响：}959 对 (\var{gvkey}, \var{permno}) 受影响，约 2.1 万份季报被截掉。例如 \var{gvkey} 001562 只剩 2024-10 以后的 2 个季度，原应覆盖 2000--2024 的 101 个季度。
+\emph{修复：}按 \var{permno} 时间轴合并连续的同一 \var{gvkey} 区间，\var{linktype} 改为聚合属性（链接期内任一段 ticker 一致即为 \var{LC}）。见第 \ref{sec:link} 节。
+
+\paragraph{\#2 用当前表头 CUSIP 匹配历史 CUSIP，造成早期样本选择偏差。}
+\emph{问题：}\var{comp.fundq} 中的 \var{cusip} 每个 \var{gvkey} 只有一个当前值，而 CRSP 一侧是历史 CUSIP；公司更换 CUSIP 之前的期间匹配不上。
+链接区间又取自匹配上的首末财报日，补下载的早期年报和最后一份晚于季报的年报都会落在区间外。
+\emph{影响：}越早的年份受影响越大；按无前视口径，2000 年股票-月季报覆盖率只有 31.3\%。
+\emph{修复：}下载 \var{comp.security}、\var{comp.sec_history}，按“历史 CUSIP + 表头 CUSIP”两层匹配，链接区间取 CRSP 属性区间与 Compustat 存续期的交集。
+2000 年覆盖率回升到 87.6\%（表 \ref{tab:linkcov}）。
+
+\paragraph{\#3 Compustat 下载起点与样本起点相同，缺少预热期。}
+\emph{问题：}旧版 Compustat 从 2000-01-01 开始下载。年报要滞后 6 个月才可用，增长率类特征还需要上一期，样本开头一两年的基本面特征大面积缺失。
+\emph{影响：}2000 年 1--6 月没有任何股票有 B/M；12 月财年公司要到 2001-06 才有第一个 B/M（截面股票数从 1{,}692 跳到 5{,}240）。
+\emph{修复：}Compustat 年度表从 1958 年、季度表从 1961 年（数据库最早）开始下载；CRSP 日频同时扩展到 1958 年。
+扩展后 2000--2025 年段的 CRSP 数据与扩展前逐行一致（抽查 2010 年，101 万行差值为 0）。
+
+\paragraph{\#4 回测引擎合并财报时没有使用链接有效期。}
+\emph{问题：}\var{Backtest/engine.py} 的 \var{Context.fundamentals()} 只按 \var{gvkey} 合并链接表，丢掉了 [\var{linkdt}, \var{linkenddt}]。
+\emph{影响：}54{,}094 份年报落在链接期外；331 个先后对应过多个 \var{gvkey} 的 \var{permno} 会被接上其他公司的财报。
+\emph{修复：}只保留 \var{datadate} 在链接期内的报表；自检脚本检查所用报表全部在链接期内。
+
+\paragraph{\#5 回测引擎的无风险利率口径用反。}
+\emph{问题：}多头分位组合 P1..Pn 用总收益计算夏普和 t 值（没有扣 \var{rf}）；零成本多空组合 $\text{LS}=\text{P}n-\text{P1}$ 本身已是超额收益，做因子回归前却又减了一次 \var{rf}。
+\emph{影响：}单腿夏普虚高约 0.1；多空组合回归的年化 alpha 被系统性压低约一个 \var{rf}（2000--2025 年约 1.8\%）。例如 B/M 十分组的 alpha 从 $-1.74\%$（$t=-0.81$）被错报为 $-3.54\%$（$t=-1.66$）。
+\emph{修复：}P 组用 $R-r_f$ 计算夏普与 t 值；LS 不再减 \var{rf}。同时：表头“年化收益”改为算术年化 $12\times$ 月均（零成本组合的复利年化受波动率拖累，没有经济含义，复利年化只对 P 组单独列出）；
+因子回归的 alpha 同时报告 OLS 与 Newey-West（6 阶）t 值。
+
+\subsection*{P1：逻辑漏洞}
+
+\paragraph{\#6 月中退市、月末停牌的股票被当作月末可交易。}
+\emph{问题：}引擎把日频聚合成月度时取每月最后一条记录的市值和价格。股票若在月中退市或停牌，其最后一条记录在月中，却被当作月末状态参与断点计算和建仓。
+\emph{影响：}全样本（2000--2025）8{,}589 个股票-月。
+\emph{修复：}股票当月最后一条记录早于全市场当月最后一个交易日时，月末市值和价格置空，不参与断点和建仓；当月收益保留，用于结算上月末形成的持仓。
+
+\paragraph{\#7 覆盖率统计偏高（手册旧版报告 89.5\%）。}
+\emph{问题：}旧版 \var{diag_coverage.py} 读取未删除基金的原始表，没有限制链接有效期，并假设财报在 \var{datadate} 当天即可得。
+\emph{修复：}重写为与特征构建规则一致的无前视口径，结果见表 \ref{tab:linkcov}。
+
+\paragraph{\#8 动量信号按行数滚动，不检查日历月是否连续。}
+\emph{问题：}股票离开股票池一段时间后再回来，“前 11 行”可能跨越数年。
+\emph{影响：}3{,}730 个股票-月（2000--2025）。
+\emph{修复：}\var{factors/momentum.py} 要求窗口首尾恰好相差 11 个日历月；模板中提醒其他按行滚动的因子同样检查。
+
+\paragraph{\#9 固定滞后对晚报公司存在前视。}
+\emph{问题：}固定滞后（季报 4 个月、年报 6 个月）下，仍有约 1.8\% 的季报、2.3\% 的年报晚于可得日才公布，多为财务困境或重述公司。
+\emph{修复：}可得日改为固定滞后与 \var{rdq} 次日所在月月末中较晚的一个（只推迟、不提前），见第 \ref{sec:timing} 节；
+推迟后若旧报表晚于新报表可得，删除旧报表，避免倒退。自检检查没有报表早于 \var{rdq} 次日使用。
+
+\subsection*{P2：口径、文档与工程}
+
+\begin{itemize}
+  \item \textbf{公司级市值。} CRSP 主表新增 \var{permco}、\var{siccd}、\var{securitybegdt}、\var{permco_mktcap}；B/M 等与合并报表相除的特征改用公司级市值，避免多类股公司 B/M 被高估。
+  \item \textbf{退市匹配窗口。} 从 31 天放宽到 365 天，找回先长期停牌、后正式退市的事件（1958--2025 年新增匹配 5 个）。NASDAQ 业绩退市补 $-55\%$（Shumway \& Warther 1999）的建议未采纳，仍统一用 $-30\%$，第 \ref{sec:delist} 节已说明如何修改。
+  \item \textbf{FF 五因子格式。} \var{raw/ff_fivefactors.parquet} 改为 float64 小数并补 \var{mkt} 列（旧版是 decimal 类型）。\var{crsp_dsi} 仍止于 2024-12，手册已注明 2025 年改用 FF 的 \var{mkt}。
+  \item \textbf{基金剔除用历史行业码。} 季度表改用不晚于该季度的最近一期年报 \var{sich}，不再用 \var{comp_company} 的当前 SIC，避免用到未来信息；季度表因此多保留 307 行。
+  \item \textbf{季度表去重。} 第 3 优先级从“与公司最近一期 \var{fyr} 相同”改为“\var{fyearq} 更大”，去掉对样本末尾信息的依赖。
+  \item \textbf{负的单季资本开支。} \var{capxq} 约 2.2\% 为负，保留原值，在清洗报告和第 \ref{sec:ytd} 节中说明。
+  \item \textbf{新增财务字段。} 下载补充了 \var{xint}、\var{dvc}/\var{dvp}/\var{dvy}、\var{txdb}、\var{tstk}、\var{mibq}、\var{pstkrq}、\var{ppent} 等字段（见变量字典）。
+  \item \textbf{手册代码。} B/M 示例中 $\text{ceq}+\text{pstk}$ 的 \var{pstk} 漏了 \var{fill_null(0.0)}，已改正（第 \ref{sec:featguide} 节）。
+  \item \textbf{链接表主/副证券。} \var{linkprim} 原先把同一 \var{gvkey} 下排第一以外的 \var{permno} 一律标为 \var{'C'}，其中 275 条其实是先后接替的股票。现在只有与主证券时间重叠的才标 \var{'C'}。
+  \item \textbf{月频脚本。} \var{DataExtraction_monthly.py} 不再删除 \var{mvel1} 缺失的行，与日频脚本一致（该脚本目前没有下游使用）。
+\end{itemize}
+
+\paragraph{验证。} 回测引擎自检 \var{Backtest/tests/check_engine.py} 从 20 项扩充到 35 项，覆盖上述 \#4、\#5、\#6、\#8、\#9 的不变量，修复后全部通过。
+
+\subsection*{第二轮审查（2026-11-26）}
+
+第二轮审查只针对数据质量，结论是没有大面积的计算错误。确认并修复了以下问题（影响都很小，不改变任何实证结论）：
+
+\paragraph{A1 原始数据中有 134 行 \texttt{high} $<$ \texttt{low}。}
+集中在 1958--1962、1971、1991 年，其中 76 行连 \var{prc} 都不在 [\var{low}, \var{high}] 之间，疑为 CRSP 原始数据录反。手册原先称此类记录为 0（只在 2000--2025 年成立）。
+\emph{修复：}清洗时把这些行的 \var{high}、\var{low} 置为缺失；\var{prc}、收益、市值不受影响。只影响用日内高低价构造的特征。
+
+\paragraph{A2 覆盖率报告口径仍略偏高。}
+诊断脚本先筛掉 \var{atq} 缺失的季报再取最新一份，可能取到一份更早的报表，而回测引擎总是取当时最新的报表。
+\emph{修复：}改为先取最新报表、再看它的 \var{atq}，并与引擎一样删去推迟后“倒退”的旧报表。全样本覆盖率从 71.3\% 降到 69.4\%，2000--2025 年从 91.4\% 降到 91.3\%；
+变化集中在 1970 年代（如 1975 年从 49.0\% 降到 26.6\%），因为那时很多最新季报没有 \var{atq}（表 \ref{tab:linkcov}）。
+
+\paragraph{A3 退市收益的填补值无法与原值区分。}
+\var{delret} $=-0.30$ 共 2{,}447 行，其中 2{,}435 行是填补值，12 行是 CRSP 原值恰好为 $-30\%$。
+\emph{修复：}主表新增 \var{delret_imputed} 列标记填补值，便于做退市收益的敏感性分析。
+
+\paragraph{A4 原始文件只按“是否存在”续传，无法追溯下载口径。}
+\emph{修复：}\var{crsp_daily_raw/_manifest.json} 记录下载所用 SQL 的指纹，\var{IPCA/raw/_manifest.json} 记录脚本指纹、查询参数和每张表的写入时间。
+再次运行时若发现现有原始文件来自另一版 SQL 或脚本，会打印警告，提示先删除旧文件再下载。
+
+\paragraph{审查中其余几条属于口径说明或未证实的风险，不作修改，已在相应章节说明：}
+\begin{itemize}
+  \item 只靠表头 CUSIP 建立的 107 条链接缺乏外部真值验证。它们只覆盖股票池 0.074\% 的股票-月，即使全部错误也不影响结论；彻底验证需要 CCM。
+  \item 主表只含满足股票池条件的期间，与 FF、JKP 一致（第 \ref{sec:universe} 节）。
+  \item Compustat 只保留美元报表：外国公司本来就不在股票池内，实际排除的是 76 家以加元报告的美国公司（见第 \ref{sec:compclean} 节“币种与外国公司”）。
+  \item 季度表剔除基金时，约 30\% 的行因缺少历史 \var{sich} 而使用当前 SIC；该字段只用于识别基金，基金不在 CRSP 普通股池内，对股票池没有影响。
+  \item 9 个退市事件的退市收益记在实际退市日之前的最后一个交易日，与 JKP 的做法一致。
+\end{itemize}
+
+\end{document}
